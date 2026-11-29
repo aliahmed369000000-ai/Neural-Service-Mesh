@@ -1060,15 +1060,19 @@ async def handle_control_task(request):
                 trained.append(inner)
         response["aggregate"] = {"method": "neural_ensemble_mean", **mt.merge_neural_results(trained)}
     if kind == "reasoning_benchmark":
+        from ai import mesh_task_protocol as mt
         reasoned = []
         for item in results:
             rpc = item.get("result") or {}
             inner = rpc.get("result") if isinstance(rpc, dict) else None
             if isinstance(inner, dict):
                 reasoned.append(inner)
+            else:
+                reasoned.append({"ok": False, "error": str(item.get("error") or (rpc.get("error") if isinstance(rpc, dict) else "no_result") or "no_result")})
         live = [r for r in reasoned if r.get("live_llm")]
         response["aggregate"] = {
             "method": "independent_reasoning_reports",
+            "consensus": mt.merge_reasoning_results(reasoned),
             "nodes_ok": sum(bool(r.get("ok")) for r in reasoned),
             "nodes_live_llm": len(live),
             "providers": sorted({str(r.get("provider")) for r in reasoned if r.get("provider")}),

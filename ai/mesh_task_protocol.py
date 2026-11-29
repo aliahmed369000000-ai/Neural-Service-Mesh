@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -1242,6 +1243,60 @@ def execute_reasoning_request(task: Dict[str, Any], llm_factory=None) -> Dict[st
             "error": f"reasoning_provider_error:{type(exc).__name__}",
             "latency_ms": round((time.time() - t0) * 1000, 2),
         }
+
+
+def _reasoning_decision(answer: Any) -> str:
+    """يستخرج سطر «القرار» من جواب العقدة؛ وإلا أول 200 حرف."""
+    text = str(answer or "").strip()
+    m = re.search(r"القرار\s*[:：]\s*(.+?)(?:\n|(?<=[.。])\s|$)", text, re.S)
+    return (m.group(1) if m else text)[:200].strip()
+
+
+def _reasoning_tokens(text: str) -> set:
+    return {t for t in re.findall(r"[\w\u0600-\u06FF]+", text.lower()) if len(t) > 1}
+
+
+def merge_reasoning_results(results: List[Dict[str, Any]], threshold: float = 0.5) -> Dict[str, Any]:
+    """إجماع لامركزي على استدلال العقد: تجميع القرارات المتشابهة (Jaccard) واشتراط أغلبية.
+
+    لا يُعدّ الإجماع «صحة»؛ هو اتفاق مستقل بين عقد حيّة فقط (live_llm).
+    العقد الفاشلة أو غير الحية لا تصوّت وتُعرض أخطاؤها صراحة.
+    """
+    results = [r for r in (results or []) if isinstance(r, dict)]
+    voters = [r for r in results if r.get("ok") and r.get("live_llm")]
+    out: Dict[str, Any] = {
+        "ok": bool(voters), "nodes_total": len(results), "nodes_voted": len(voters),
+        "nodes_failed": len(results) - len(voters),
+        "errors": [str(r.get("error")) for r in results if r.get("error")],
+        "consensus_reached": False, "agreement_ratio": 0.0,
+    }
+    if not voters:
+        return out
+    clusters: List[Dict[str, Any]] = []
+    for r in voters:
+        decision = _reasoning_decision(r.get("answer"))
+        toks = _reasoning_tokens(decision)
+        for c in clusters:
+            union = toks | c["tokens"]
+            if union and len(toks & c["tokens"]) / len(union) >= threshold:
+                c["members"].append(r)
+                break
+        else:
+            clusters.append({"decision": decision, "tokens": toks, "members": [r]})
+    clusters.sort(key=lambda c: len(c["members"]), reverse=True)
+    top = clusters[0]
+    out.update({
+        "agreement_ratio": round(len(top["members"]) / len(voters), 4),
+        "consensus_reached": len(top["members"]) * 2 > len(voters),
+        "consensus_decision": top["decision"],
+        "consensus_size": len(top["members"]),
+        "dissent": [
+            {"decision": c["decision"], "providers": sorted({str(m.get("provider")) for m in c["members"]}),
+             "count": len(c["members"])}
+            for c in clusters[1:]
+        ],
+    })
+    return out
 
 
 def dispatch_task(kind: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
