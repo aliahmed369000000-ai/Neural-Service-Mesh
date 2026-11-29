@@ -1066,13 +1066,22 @@ async def handle_control_task(request):
             rpc = item.get("result") or {}
             inner = rpc.get("result") if isinstance(rpc, dict) else None
             if isinstance(inner, dict):
-                reasoned.append(inner)
+                reasoned.append({**inner, "node_id": item.get("target")})
             else:
-                reasoned.append({"ok": False, "error": str(item.get("error") or (rpc.get("error") if isinstance(rpc, dict) else "no_result") or "no_result")})
+                reasoned.append({"ok": False, "node_id": item.get("target"), "error": str(item.get("error") or (rpc.get("error") if isinstance(rpc, dict) else "no_result") or "no_result")})
         live = [r for r in reasoned if r.get("live_llm")]
+        consensus = mt.merge_reasoning_results(reasoned)
+        rep_updates = {}
+        for nid, delta in mt.reputation_deltas_from_consensus(consensus).items():
+            try:
+                node.update_reputation(nid, delta=delta, reason="reasoning_consensus")
+                rep_updates[nid] = delta
+            except Exception as exc:
+                logger.warning("reputation update failed for %s: %s", nid, exc)
         response["aggregate"] = {
             "method": "independent_reasoning_reports",
-            "consensus": mt.merge_reasoning_results(reasoned),
+            "reputation_updates": rep_updates,
+            "consensus": consensus,
             "nodes_ok": sum(bool(r.get("ok")) for r in reasoned),
             "nodes_live_llm": len(live),
             "providers": sorted({str(r.get("provider")) for r in reasoned if r.get("provider")}),

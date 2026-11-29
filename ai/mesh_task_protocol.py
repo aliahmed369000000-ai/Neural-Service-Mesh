@@ -1290,13 +1290,27 @@ def merge_reasoning_results(results: List[Dict[str, Any]], threshold: float = 0.
         "consensus_reached": len(top["members"]) * 2 > len(voters),
         "consensus_decision": top["decision"],
         "consensus_size": len(top["members"]),
+        "consensus_nodes": sorted(str(m["node_id"]) for m in top["members"] if m.get("node_id")),
         "dissent": [
             {"decision": c["decision"], "providers": sorted({str(m.get("provider")) for m in c["members"]}),
-             "count": len(c["members"])}
+             "count": len(c["members"]),
+             "nodes": sorted(str(m["node_id"]) for m in c["members"] if m.get("node_id"))}
             for c in clusters[1:]
         ],
     })
     return out
+
+
+def reputation_deltas_from_consensus(consensus: Dict[str, Any], min_voters: int = 3) -> Dict[str, int]:
+    """مكافأة عقد الإجماع (+1) فقط، بلا عقوبة للمعارضين (الأقلية قد تكون على حق).
+
+    يُشترط min_voters عقد حيّة على الأقل ليصعب التلاعب بالسمعة بعقدتين متواطئتين.
+    """
+    if not isinstance(consensus, dict) or not consensus.get("consensus_reached"):
+        return {}
+    if int(consensus.get("nodes_voted") or 0) < min_voters:
+        return {}
+    return {nid: 1 for nid in consensus.get("consensus_nodes") or []}
 
 
 def dispatch_task(kind: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:

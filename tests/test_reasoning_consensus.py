@@ -42,5 +42,32 @@ class ReasoningConsensusTests(unittest.TestCase):
         self.assertFalse(out["consensus_reached"])
 
 
+
+class ReputationFromConsensusTests(unittest.TestCase):
+    def _three(self):
+        return mt.merge_reasoning_results([
+            _r("القرار: نفّذ اختبار E2E على العقدتين", node_id="n1"),
+            _r("القرار: نفّذ اختبار E2E على العقدتين الآن", provider="openai", node_id="n2"),
+            _r("القرار: أجّل الاختبار حتى الصيانة", provider="gemini", node_id="n3"),
+        ])
+
+    def test_only_consensus_nodes_rewarded_dissent_not_penalized(self):
+        c = self._three()
+        self.assertEqual(c["consensus_nodes"], ["n1", "n2"])
+        self.assertEqual(c["dissent"][0]["nodes"], ["n3"])
+        self.assertEqual(mt.reputation_deltas_from_consensus(c), {"n1": 1, "n2": 1})
+
+    def test_too_few_voters_no_reputation(self):
+        c = mt.merge_reasoning_results([
+            _r("القرار: نفّذ الاختبار", node_id="n1"), _r("القرار: نفّذ الاختبار", node_id="n2"),
+        ])
+        self.assertTrue(c["consensus_reached"])
+        self.assertEqual(mt.reputation_deltas_from_consensus(c), {})
+
+    def test_no_consensus_no_reputation(self):
+        c = mt.merge_reasoning_results([_r("القرار: ألف باء", node_id="a"), _r("القرار: سين صاد", node_id="b")])
+        self.assertEqual(mt.reputation_deltas_from_consensus(c), {})
+
+
 if __name__ == "__main__":
     unittest.main()
