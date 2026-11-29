@@ -3236,7 +3236,9 @@ class LivingMeshNode:
             state = self._load_state()
             rep = state.setdefault("reputation", {})
             entry = rep.setdefault(node_id, {"score": 0, "events": []})
-            entry["score"] = int(entry.get("score") or 0) + int(delta)
+            now = datetime.now(timezone.utc)
+            entry["score"] = self._decay_score(entry.get("score"), entry.get("updated"), now) + int(delta)
+            entry["updated"] = now.isoformat()
             entry["events"] = (entry.get("events") or [])[-50:] + [{
                 "delta": int(delta),
                 "reason": reason,
@@ -3246,12 +3248,49 @@ class LivingMeshNode:
             self._save_state(state)
         return entry
 
+    @staticmethod
+    def _reputation_half_life_days() -> float:
+        """نصف عمر السمعة بالأيام (NSM_REPUTATION_HALF_LIFE_DAYS، الافتراضي 14؛ ≤0 يعطّل التلاشي)."""
+        try:
+            return float(os.environ.get("NSM_REPUTATION_HALF_LIFE_DAYS", "14"))
+        except (TypeError, ValueError):
+            return 14.0
+
+    @classmethod
+    def _decay_score(cls, score: Any, updated_iso: Any, now: datetime) -> Any:
+        """تلاشٍ أسّي للسمعة منذ آخر تحديث. بلا طابع زمني (سجل قديم) أو أقل من دقيقة: بلا تغيير."""
+        try:
+            base = int(score or 0) if not isinstance(score, float) else score
+            half = cls._reputation_half_life_days()
+            if half <= 0 or not updated_iso:
+                return base
+            last = datetime.fromisoformat(str(updated_iso))
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            elapsed_days = (now - last).total_seconds() / 86400.0
+            if elapsed_days * 1440.0 < 1.0:
+                return base
+            return round(base * (0.5 ** (elapsed_days / half)), 4)
+        except (TypeError, ValueError):
+            return score if isinstance(score, (int, float)) else 0
+
+    def _decayed_entry(self, entry: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+        out = dict(entry)
+        decayed = self._decay_score(entry.get("score"), entry.get("updated"), now)
+        if decayed != entry.get("score"):
+            out["raw_score"] = entry.get("score")
+            out["score"] = decayed
+        return out
+
     def get_reputation(self, node_id: str = None) -> Dict[str, Any]:
+        """السمعة الفعّالة (بعد التلاشي الزمني) كنسخة؛ لا تُعدَّل الحالة المخزّنة عند القراءة."""
         state = self._load_state()
         rep = state.get("reputation") or {}
+        now = datetime.now(timezone.utc)
         if node_id:
-            return rep.get(node_id) or {"score": 0, "events": []}
-        return rep
+            entry = rep.get(node_id)
+            return self._decayed_entry(entry, now) if isinstance(entry, dict) else {"score": 0, "events": []}
+        return {nid: (self._decayed_entry(e, now) if isinstance(e, dict) else e) for nid, e in rep.items()}
 
     def build_unified_task(self, kind: str, payload: Dict[str, Any], ttl: int = 4) -> Dict[str, Any]:
         """رسالة Task موحّدة (غلاف قياسي لكل المهام)."""
@@ -3282,7 +3321,7 @@ class LivingMeshNode:
             "online_peers": len(online),
             "known_nodes": len(nodes),
             "identity_pub_fingerprint": hashlib.sha256(self._pub_pem().encode()).hexdigest()[:16],
-            "reputation_self": (rep.get(self.node_id) or {}).get("score", 0),
+            "reputation_self": self.get_reputation(self.node_id).get("score", 0),
             "receipts": len(state.get("receipts") or {}),
             "task_inbox": len(state.get("task_inbox") or {}),
             "content_objects": len(list(self.content_dir.glob("*.bin"))) if self.content_dir.exists() else 0,
