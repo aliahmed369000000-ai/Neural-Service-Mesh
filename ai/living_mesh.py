@@ -1792,8 +1792,20 @@ class LivingMeshNode:
 
     @staticmethod
     def _dispatch_succeeded(result: Any) -> bool:
-        return isinstance(result, dict) and not result.get("error") and (
-            bool(result.get("ok")) or result.get("result") is not None)
+        if not isinstance(result, dict) or result.get("error") or not result.get("ok"):
+            return False
+        inner = result.get("result")
+        return not isinstance(inner, dict) or bool(inner.get("ok", True))
+
+    @staticmethod
+    def _dispatch_not_workers_fault(result: Any) -> bool:
+        """هل الفشل من النوع الذي لا يُلام عليه العامل؟ (نفس قائمة MeshJobOrchestrator)"""
+        if not isinstance(result, dict):
+            return False
+        from ai.mesh_job_orchestrator import NON_RETRYABLE_ERRORS
+        inner = result.get("result")
+        err = inner.get("error") if isinstance(inner, dict) else None
+        return (err or result.get("error")) in NON_RETRYABLE_ERRORS
 
     def record_dispatch_outcome(self, host: str, port: int, ok: bool,
                                 latency_ms: Optional[float] = None,
@@ -2901,9 +2913,11 @@ class LivingMeshNode:
             result = await self._dispatch_mesh_task_raw(host, port, kind, data, target_id=target_id, **kw)
             return result
         finally:
-            self.record_dispatch_outcome(
-                host, port, self._dispatch_succeeded(result),
-                (time.monotonic() - t0) * 1000.0, target_id=target_id)
+            # رفض ناتج عن المهمة نفسها (مكررة/ملغاة/قدرات) لا يُحتسب على العامل
+            if not self._dispatch_not_workers_fault(result):
+                self.record_dispatch_outcome(
+                    host, port, self._dispatch_succeeded(result),
+                    (time.monotonic() - t0) * 1000.0, target_id=target_id)
 
     async def _dispatch_mesh_task_raw(
         self,
@@ -2934,13 +2948,22 @@ class LivingMeshNode:
             )
             if rpc.get("result") is not None or rpc.get("ok"):
                 return rpc
+            # العامل أقرّ بالاستلام (ACK): المهمة عنده فعلاً، وإعادة إرسالها لا تُنتج
+            # إلا duplicate_rejected — نبلّغ المهلة/الانقطاع كما هو.
+            if rpc.get("acked"):
+                return rpc
             # فشل RPC المباشر — جرّب relay بدون انتظار إن طُلب
             if use_relay:
                 relay = await self.send_to_peer_with_relay(
                     host, int(port), kind, data, target_id=target_id
                 )
+                # «سُلِّمت الرسالة» ليست «نجحت المهمة»: لا نتيجة لدينا فـok=False دائماً
                 return {
-                    "ok": bool(relay.get("ok")),
+                    "ok": False,
+                    "delivered": bool(relay.get("ok")),
+                    "error": rpc.get("error") or "no_result",
+                    "result": None,
+                    "acked": False,
                     "mode": f"relay_after_rpc_fail:{relay.get('mode')}",
                     "task_id": task_id,
                     "rpc_error": rpc.get("error"),

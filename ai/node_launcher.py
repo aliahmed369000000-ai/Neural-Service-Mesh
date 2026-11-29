@@ -1006,7 +1006,11 @@ async def handle_control_task(request):
 
     async def run_one(target):
         try:
-            timeout_s = float(params.get("timeout_s", 30 if kind == "neural_train_benchmark" else 15))
+            default_timeout = 30.0 if kind == "neural_train_benchmark" else 15.0
+            if kind == "reasoning_benchmark":
+                from ai.task_timeouts import remote_task_timeout
+                default_timeout = remote_task_timeout("reasoning_request", default_timeout)
+            timeout_s = float(params.get("timeout_s", default_timeout))
             if kind == "latency_benchmark":
                 result = await node.ping_peer(target["host"], target["port"], timeout=timeout_s)
             elif kind == "capability_report":
@@ -1061,16 +1065,20 @@ async def handle_control_task(request):
         response["aggregate"] = {"method": "neural_ensemble_mean", **mt.merge_neural_results(trained)}
     if kind == "reasoning_benchmark":
         from ai import mesh_task_protocol as mt
-        reasoned = []
+        reasoned, failed, no_result = [], [], []
         for item in results:
             rpc = item.get("result") or {}
             inner = rpc.get("result") if isinstance(rpc, dict) else None
+            ok_inner = isinstance(inner, dict) and bool(inner.get("ok"))
             if isinstance(inner, dict):
-                reasoned.append({**inner, "node_id": item.get("target")})
-            else:
-                reasoned.append({"ok": False, "node_id": item.get("target"), "error": str(item.get("error") or (rpc.get("error") if isinstance(rpc, dict) else "no_result") or "no_result")})
+                reasoned.append({**inner, "target": item["target"], "node_id": item["target"]})
+            if not ok_inner:
+                err = (inner or {}).get("error") or (rpc.get("error") if isinstance(rpc, dict) else None) or item.get("error") or "no_result"
+                failed.append({"node": item["target"], "error": err})
+                if not isinstance(inner, dict):
+                    no_result.append({"ok": False, "node_id": item["target"], "error": str(err)})
         live = [r for r in reasoned if r.get("live_llm")]
-        consensus = mt.merge_reasoning_results(reasoned)
+        consensus = mt.merge_reasoning_results(reasoned + no_result)
         rep_updates = {}
         for nid, delta in mt.reputation_deltas_from_consensus(consensus).items():
             try:
@@ -1085,8 +1093,10 @@ async def handle_control_task(request):
             "nodes_ok": sum(bool(r.get("ok")) for r in reasoned),
             "nodes_live_llm": len(live),
             "providers": sorted({str(r.get("provider")) for r in reasoned if r.get("provider")}),
-            "reports": [{"provider": r.get("provider"), "model": r.get("model"), "live_llm": r.get("live_llm"), "answer": r.get("answer")} for r in reasoned],
+            "failed": failed,
+            "reports": [{"node": r.get("target"), "provider": r.get("provider"), "model": r.get("model"), "live_llm": r.get("live_llm"), "answer": r.get("answer")} for r in reasoned],
         }
+
     if kind == "forecast_consensus_benchmark":
         forecasts = []
         for item in results:

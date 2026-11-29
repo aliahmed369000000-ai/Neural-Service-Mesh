@@ -19,7 +19,9 @@ MIN_LOCAL_TIMEOUT = 5.0
 MAX_LOCAL_TIMEOUT = 1800.0
 
 # أنواع المهام التي قد تُجيب منها العقدة بنموذج لغوي (ثابت mesh_task_protocol.KIND_INFERENCE)
-_LLM_KINDS = ("inference_request",)
+_LLM_KINDS = ("inference_request", "reasoning_request")
+# الاستدلال الحي يمر بسلسلة مزوّدين (إعادة محاولة + تبديل) فلا تكفيه مهلة المهام القصيرة
+REASONING_MIN_TIMEOUT = 90.0
 
 
 def local_timeout_sec() -> float:
@@ -43,6 +45,8 @@ def remote_task_timeout(kind: str, base: float) -> float:
             return max(float(explicit), 1.0)
         except ValueError:
             pass
+    if kind == "reasoning_request":
+        base = max(base, REASONING_MIN_TIMEOUT)
     if kind in _LLM_KINDS and local_llm_configured():
         return max(base, local_timeout_sec() + 20.0)
     return base
