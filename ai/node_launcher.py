@@ -586,6 +586,7 @@ async def handle_product_summarize(request):
         strategy=body.get("strategy") or "majority",
         quorum=int(body.get("quorum") or 1),
         timeout_per_task=float(body.get("timeout_per_task") or 12.0),
+        retry_failed=body.get("retry_failed", 1),
     )
     return web.json_response({
         "ok": report.get("ok"),
@@ -625,6 +626,7 @@ async def handle_web_task(request):
         max_chars=int(body.get("max_chars") or 6000),
         timeout_per_task=float(body.get("timeout_per_task") or 20.0),
         allowlist=body.get("allowlist"),
+        retry_failed=body.get("retry_failed", 1),
     )
     return web.json_response(report)
 
@@ -667,6 +669,7 @@ async def handle_collective_search(request):
         quorum=int(body.get("quorum") or 1),
         timeout_per_task=float(body.get("timeout_per_task") or 12.0),
         then_summarize=bool(body.get("then_summarize") or False),
+        retry_failed=body.get("retry_failed", 1),
     )
     return web.json_response(report)
 
@@ -691,6 +694,7 @@ async def handle_collective_summary(request):
         strategy=body.get("strategy") or "majority",
         quorum=int(body.get("quorum") or 2),
         timeout_per_task=float(body.get("timeout_per_task") or 12.0),
+        retry_failed=body.get("retry_failed", 1),
     )
     return web.json_response(report)
 

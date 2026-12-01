@@ -695,6 +695,7 @@ class MeshJobOrchestrator:
         timeout_per_task: float = 12.0,
         require_capabilities=None,
         worker_list: Optional[List[Dict[str, Any]]] = None,
+        retry_failed: Any = 1,
     ) -> Dict[str, Any]:
         """
         تلخيص جماعي لمصادر محلية مع إثبات:
@@ -813,7 +814,7 @@ class MeshJobOrchestrator:
                 strategy=strategy,
                 quorum=min(quorum, len(uniq)),
                 timeout_per_task=timeout_per_task,
-                retry_failed=1,
+                retry_failed=retry_failed,
                 worker_list=uniq,
                 require_capabilities=require_capabilities or ["text"],
             )
@@ -894,6 +895,63 @@ class MeshJobOrchestrator:
         return items[: max(1, limit)]
 
 
+    async def _retry_failed_shards(
+        self,
+        jobs: List[Any],
+        first: List[Dict[str, Any]],
+        *,
+        retry_budget: int,
+        workers: List[Dict[str, Any]],
+        require_capabilities=None,
+        n_workers: int = 3,
+        timeout: float = 12.0,
+    ):
+        """يعيد شريحة العامل الفاشل (فشل قابل للإعادة) على عامل بديل لم يُستخدم.
+
+        كان فشل عامل في البحث الجماعي يُسقط وثائق شريحته بصمت. الآن تُعاد الشريحة نفسها
+        بـ task_id جديد (retry_of = المحاولة الأصلية) حتى ميزانية retry_budget الكلية، على جولات
+        متوازية؛ فشل البديل يُعاد بدوره ما بقيت ميزانية وبدلاء. يرجع (محاولات_إضافية, عدد_الإعادات).
+        """
+        def _retryable(a):
+            return not a.get("ok") and (a.get("error") or "unknown") not in NON_RETRYABLE_ERRORS
+
+        pending = [(j, a) for j, a in zip(jobs, first) if _retryable(a)]
+        extra: List[Dict[str, Any]] = []
+        retries_done = 0
+        if not pending or retry_budget <= 0:
+            return extra, retries_done
+        used = {w.get("peer_id") or w.get("id") for w in workers}
+        used |= {a.get("worker") for a in first if a.get("worker")}
+        try:
+            ranked = self._rank_workers(
+                require_capabilities=require_capabilities,
+                max_workers=n_workers + retry_budget + 2,
+            )
+        except Exception:
+            ranked = []
+        alternates = [w for w in ranked if (w.get("peer_id") or w.get("id")) not in used]
+        while pending and retries_done < retry_budget and alternates:
+            batch = pending[: min(len(alternates), retry_budget - retries_done)]
+            rest = pending[len(batch):]
+            new_jobs = []
+            for (_w, kind, payload), att in batch:
+                w = alternates.pop(0)
+                used.add(w.get("peer_id") or w.get("id"))
+                p2 = dict(payload)
+                p2["task_id"] = f"{payload.get('job_id', 'shard')}_sretry_{uuid.uuid4().hex[:6]}"
+                p2["retry_of"] = att.get("task_id")
+                new_jobs.append((w, kind, p2))
+            results = await self._dispatch_many(new_jobs, timeout)
+            again = []
+            for nj, att, res in zip(new_jobs, [a for _, a in batch], results):
+                res["retry_of"] = att.get("task_id")
+                extra.append(res)
+                retries_done += 1
+                if _retryable(res):
+                    again.append((nj, res))
+            pending = again + rest
+        return extra, retries_done
+
     async def submit_collective_search(
         self,
         query: str,
@@ -907,11 +965,14 @@ class MeshJobOrchestrator:
         then_summarize: bool = False,
         require_capabilities=None,
         worker_list: Optional[List[Dict[str, Any]]] = None,
+        retry_failed: Any = 1,
     ) -> Dict[str, Any]:
         """
         بحث معرفي متعدد المصادر — corpus مُمرَّر فقط (لا HTTP خارجي / لا SSRF).
         يوزّع الوثائق على العمال، يدمج النتائج حسب score، ويعيد hashes + snippets.
         إن then_summarize=True يمرّر أفضل المصادر إلى submit_collective_summary.
+        retry_failed: شريحة عامل فاشل (غير NON_RETRYABLE) تُعاد على عامل بديل لم يُستخدم بدل ضياع
+        وثائقها بصمت؛ عدد صحيح (الافتراضي 1، 0 يعطّل) أو "auto"؛ تظهر القيمة كـ retry_budget.
         """
         from ai import mesh_task_protocol as mt
 
@@ -929,6 +990,8 @@ class MeshJobOrchestrator:
         workers = workers[: max(1, n_workers)]
         job_id = f"csearch_{uuid.uuid4().hex[:12]}"
         t0 = time.time()
+        retry_budget = self._resolve_retry_budget(retry_failed, workers)
+        retries_done = 0
 
         # توزيع الوثائق على العمال (شرائح)
         if workers:
@@ -954,7 +1017,13 @@ class MeshJobOrchestrator:
                     "top_k": top_k,
                 }
                 search_jobs.append((w, mt.KIND_SEARCH, payload))
-            attempts.extend(await self._dispatch_many(search_jobs, timeout_per_task))
+            first = await self._dispatch_many(search_jobs, timeout_per_task)
+            attempts.extend(first)
+            extra_atts, retries_done = await self._retry_failed_shards(
+                search_jobs, first, retry_budget=retry_budget, workers=workers,
+                require_capabilities=require_capabilities or ["text"],
+                n_workers=n_workers, timeout=timeout_per_task)
+            attempts.extend(extra_atts)
         else:
             # محلي على العقدة المنظمة
             local = mt.execute_search_chunk({
@@ -1008,6 +1077,8 @@ class MeshJobOrchestrator:
             ],
             "workers_used": [a.get("worker") for a in attempts],
             "attempts_ok": sum(1 for a in attempts if a.get("ok")),
+            "retries_done": retries_done,
+            "retry_budget": retry_budget,
             "elapsed_ms": round((time.time() - t0) * 1000, 2),
             "ts": datetime.now(timezone.utc).isoformat(),
         }
@@ -1038,6 +1109,7 @@ class MeshJobOrchestrator:
                     timeout_per_task=timeout_per_task,
                     worker_list=workers or None,
                     require_capabilities=require_capabilities or ["text"],
+                    retry_failed=retry_failed,
                 )
                 out["summary"] = {
                     "ok": summary.get("ok"),
@@ -1083,6 +1155,7 @@ class MeshJobOrchestrator:
         timeout_per_task: float = 20.0,
         allowlist: Optional[List[str]] = None,
         worker_list: Optional[List[Dict[str, Any]]] = None,
+        retry_failed: Any = 1,
     ) -> Dict[str, Any]:
         """تكليف عامل/عمال بجلب صفحة HTTPS عامة (محمي من SSRF)."""
         from ai import mesh_task_protocol as mt
@@ -1103,7 +1176,7 @@ class MeshJobOrchestrator:
             strategy=strategy,
             quorum=max(1, quorum),
             timeout_per_task=timeout_per_task,
-            retry_failed=1,
+            retry_failed=retry_failed,
             worker_list=worker_list,
             require_capabilities=["web"],
         )
