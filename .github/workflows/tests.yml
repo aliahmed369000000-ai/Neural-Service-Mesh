@@ -57,3 +57,32 @@ jobs:
         run: |
           find . -name "*.py" -not -path "./node_modules/*" \
             -print0 | xargs -0 -I{} python3 -m py_compile {}
+
+  mesh:
+    # pytest.ini يحصر testpaths في ai وknowledge فلا يجمع مهمة full مجلد tests/ إطلاقاً،
+    # وقائمة critical لا تضمّ المُنسِّق؛ فاختبارات عقد الشبكة هذه لم تكن تعمل في أي مهمة.
+    name: اختبارات العقد اللامركزية (المُنسِّق · الإجماع · السمعة)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: تثبيت اعتماديات الاختبار
+        run: pip install -q pytest numpy requests scikit-learn aiohttp cryptography
+      - name: اختبارات العقد والمُنسِّق
+        run: |
+          python3 -m pytest -q --tb=line \
+            tests/test_mesh_job_orchestrator.py \
+            tests/test_orchestrator_parallel_dispatch.py \
+            tests/test_orchestrator_early_quorum.py \
+            tests/test_neural_peer_ranking.py \
+            tests/test_retry_budget_normalization.py \
+            tests/test_collective_search.py \
+            tests/test_collective_search_failover.py \
+            tests/test_collective_search_reputation.py \
+            tests/test_collective_summary.py \
+            tests/test_port_zero_peer_filtering.py \
+            tests/test_open_weights_gateway.py
