@@ -183,3 +183,56 @@ def test_neural_blend_env_controls_weight(node, monkeypatch):
     assert node.neural_score("good") == pytest.approx(adv.success_rate("good"))
     monkeypatch.setenv("NSM_NEURAL_BLEND", "not-a-number")
     assert 0.0 <= node.neural_score("good") <= 1.0
+
+
+# ── retry_failed="auto" على عقدة ومستشار حقيقيَّين ────────────────────────────
+def _four_peer_health(node):
+    """good/good2 سليمان و bad/bad2 فاشلان، مدرَّبون بحركة متداخلة، بنفس الكمون والوصولية."""
+    hosts = {"good": ("g", 1), "good2": ("g2", 3), "bad": ("b", 2), "bad2": ("b2", 4)}
+    node._save_state({"nodes": {pid: {"id": pid, "status": "online", "host": h, "port": p,
+                                      "last_seen": _now()} for pid, (h, p) in hosts.items()}})
+    for _ in range(40):
+        for pid, (h, p) in hosts.items():
+            node.record_dispatch_outcome(h, p, pid.startswith("good"), 20.0 if pid.startswith("good") else 900.0,
+                                         target_id=pid)
+    health = NodeHealthLayer(node)
+    health._route_cache = {pid: {"ok": True, "rtt_ms": 50.0, "path": "direct"} for pid in hosts}
+    return health
+
+
+def test_auto_retry_budget_from_real_advisor_scores(node):
+    _train(node)
+    health = _health(node)
+    ranked = health.rank_workers()
+    good = [r for r in ranked if r["peer_id"] == "good"]
+    bad = [r for r in ranked if r["peer_id"] == "bad"]
+    assert good[0]["neural_score"] > 0.8 > 0.4 > bad[0]["neural_score"]
+    orch = health.orchestrator()
+    assert orch._auto_retry_budget(good * 2) == 1        # موثوقون ⇒ الحدّ الأدنى
+    assert orch._auto_retry_budget(bad * 2) == 2         # ≈1.6 فشل متوقَّع
+    assert orch._auto_retry_budget(bad * 3) == 3         # ≈2.4
+
+
+def test_submit_job_auto_retry_end_to_end_through_health_layer(node, monkeypatch):
+    health = _four_peer_health(node)
+
+    async def fake_request(host, port, kind, data, timeout=15.0, **kw):
+        if host in ("g", "g2"):
+            return {"ok": True, "result": {"ok": True, "output": "same"}, "acked": True}
+        raise ConnectionError("down")
+    monkeypatch.setattr(node, "request_from_peer", fake_request)
+
+    ranked = {r["peer_id"]: r for r in health.rank_workers()}
+    first = [ranked["bad"], ranked["bad2"]]              # عاملان غير موثوقين، والسليمان بديلان
+
+    def run(retry_failed):
+        return asyncio.run(health.submit_job("predict", {"p": 1}, n_workers=2, strategy="majority",
+                                             quorum=2, retry_failed=retry_failed, worker_list=first,
+                                             timeout_per_task=2.0))
+    rep_auto = run("auto")
+    assert rep_auto["retry_budget"] == 2 and rep_auto["retries_done"] == 2
+    assert rep_auto["ok"] and rep_auto["quorum_met"]
+
+    rep_one = run(1)                                     # الصريح لا يتأثر: يكتفي ببديل واحد فلا نصاب
+    assert rep_one["retry_budget"] == 1 and rep_one["retries_done"] == 1
+    assert not rep_one["ok"] and rep_one["error"] == "quorum_not_met"

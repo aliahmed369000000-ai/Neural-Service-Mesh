@@ -164,3 +164,113 @@ def test_failed_retry_chains_to_next_alternate():
     assert rep["retries_done"] == 2
     assert rep["ok"] and rep["quorum_met"]
     assert {a["worker"] for a in rep["all_results"]} == {"w1", "w2", "a1", "a2"}
+
+
+# ── retry_failed="auto": ميزانية الإعادة من موثوقية العمال (neural_score) ─────────────
+import math  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+class ScoredNode(FakeNode):
+    """FakeNode + neural_score(peer_id, rep_map) كما في LivingMeshNode."""
+
+    def __init__(self, scores=None, raises=False):
+        super().__init__()
+        self._scores = scores or {}
+        self._raises = raises
+
+    def neural_score(self, peer_id, rep_all=None):
+        if self._raises:
+            raise RuntimeError("advisor down")
+        return self._scores.get(peer_id)
+
+
+def _ws(*scores):
+    return [{"peer_id": f"w{i}", "host": "h", "port": i + 1, "neural_score": s}
+            for i, s in enumerate(scores)]
+
+
+def test_auto_budget_healthy_workers_keeps_default_of_one():
+    orch = MeshJobOrchestrator(FakeNode())
+    assert orch._auto_retry_budget(_ws(0.95, 0.95, 0.95)) == 1   # 0.15 فشل متوقَّع → الحدّ الأدنى 1
+
+
+def test_auto_budget_scales_with_expected_failures_and_is_capped(monkeypatch):
+    monkeypatch.delenv("NSM_ORCH_AUTO_RETRY_MAX", raising=False)
+    orch = MeshJobOrchestrator(FakeNode())
+    assert orch._auto_retry_budget(_ws(0.5, 0.5)) == 1            # 1.0 → 1 (لا قفزة بسبب خطأ فاصلة عائمة)
+    assert orch._auto_retry_budget(_ws(0.3, 0.3)) == 2            # 1.4 → 2
+    assert orch._auto_retry_budget(_ws(0.2, 0.2, 0.2)) == 3       # 2.4 → 3
+    assert orch._auto_retry_budget(_ws(0.0, 0.0, 0.0, 0.0, 0.0)) == 3   # 5 → سقف 3
+    monkeypatch.setenv("NSM_ORCH_AUTO_RETRY_MAX", "2")
+    assert orch._auto_retry_budget(_ws(0.0, 0.0, 0.0, 0.0, 0.0)) == 2
+    monkeypatch.setenv("NSM_ORCH_AUTO_RETRY_MAX", "garbage")      # قيمة تالفة → السقف الافتراضي لا استثناء
+    assert orch._auto_retry_budget(_ws(0.0, 0.0, 0.0, 0.0, 0.0)) == 3
+
+
+def test_auto_budget_unknown_scores_are_neutral():
+    orch = MeshJobOrchestrator(FakeNode())          # لا neural_score في العقدة ولا في العمال
+    assert orch._auto_retry_budget(_ws(None, None, None)) == 2    # 3 × 0.5 = 1.5 → 2
+    assert orch._auto_retry_budget([]) == 1
+
+
+def test_auto_budget_falls_back_to_node_neural_score():
+    node = ScoredNode({"w0": 0.1, "w1": 0.1, "w2": 0.1})
+    orch = MeshJobOrchestrator(node)
+    assert orch._auto_retry_budget(_ws(None, None, None)) == 3    # 2.7 → 3
+    # وقيمة العامل نفسه تسبق العقدة
+    assert orch._auto_retry_budget(_ws(1.0, 1.0, 1.0)) == 1
+
+
+@pytest.mark.parametrize("bad", [True, False, float("nan"), float("inf"), "0.9", [0.9]])
+def test_auto_budget_ignores_malformed_scores(bad):
+    orch = MeshJobOrchestrator(FakeNode())
+    assert orch._auto_retry_budget(_ws(bad, bad)) == 1            # كلاهما "مجهول" 0.5 → 1.0 → 1
+
+
+def test_auto_budget_clamps_out_of_range_and_survives_advisor_errors():
+    orch = MeshJobOrchestrator(FakeNode())
+    assert orch._auto_retry_budget(_ws(5.0, -2.0)) == 1           # 5.0→1 (فشل 0) و−2→0 (فشل 1) = 1
+    orch = MeshJobOrchestrator(ScoredNode(raises=True))
+    assert orch._auto_retry_budget(_ws(None, None)) == 1          # المستشار معطوب → مجهول، لا استثناء
+
+
+def _auto_job(scores, retry_failed):
+    """عاملان أوّلان يفشلان دائماً، وبديلان سليمان؛ نصاب 2 بأغلبية."""
+    first = [{"peer_id": f"w{i + 1}", "host": "h", "port": i + 1, "neural_score": s}
+             for i, s in enumerate(scores)]
+    alts = [{"peer_id": f"a{i}", "host": "h", "port": 10 + i} for i in (1, 2)]
+    orch = MeshJobOrchestrator(FakeNode())
+    orch._rank_workers = lambda **kw: first + alts  # type: ignore
+
+    async def fake(worker, kind, payload, timeout):
+        wid = worker["peer_id"]
+        await asyncio.sleep(0.01)
+        if wid.startswith("w"):
+            return {"ok": False, "worker": wid, "task_id": payload["task_id"], "error": "boom",
+                    "rtt_ms": 1, "result": None, "digest": None}
+        return {"ok": True, "worker": wid, "task_id": payload["task_id"], "acked": True, "rtt_ms": 1,
+                "error": None, "result": {"ok": True, "output": "same"}, "digest": "d"}
+
+    orch._dispatch_one = fake  # type: ignore
+    return asyncio.run(orch.submit_job("inference_request", {"p": 1}, n_workers=2,
+                                       strategy=STRATEGY_MAJORITY, retry_failed=retry_failed,
+                                       quorum=2, worker_list=first))
+
+
+def test_submit_job_auto_retries_more_for_unreliable_workers():
+    rep = _auto_job((0.3, 0.3), "auto")             # 1.4 → ميزانية 2: يُعاد العاملان كلاهما
+    assert rep["retry_budget"] == 2 and rep["retries_done"] == 2
+    assert rep["ok"] and rep["quorum_met"]
+
+
+def test_submit_job_explicit_int_is_unchanged():
+    rep = _auto_job((0.3, 0.3), 1)                  # الصريح لا يتأثر بالموثوقية
+    assert rep["retry_budget"] == 1 and rep["retries_done"] == 1
+    assert not rep["ok"] and rep["error"] == "quorum_not_met"
+
+
+def test_submit_job_auto_with_healthy_workers_matches_default():
+    rep = _auto_job((0.95, 0.95), "auto")
+    assert rep["retry_budget"] == 1 and rep["retries_done"] == 1

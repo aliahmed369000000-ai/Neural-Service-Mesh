@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import logging
 import time
@@ -26,6 +27,9 @@ STRATEGY_FIRST = "first_success"
 STRATEGY_MAJORITY = "majority"
 STRATEGY_REPUTATION = "best_reputation"
 ALL_STRATEGIES = {STRATEGY_FIRST, STRATEGY_MAJORITY, STRATEGY_REPUTATION}
+
+# retry_failed="auto": ميزانية الإعادة تُحسب من موثوقية العمال المستهدفين (انظر _auto_retry_budget)
+RETRY_AUTO = "auto"
 
 # أخطاء لا تُعاد محاولتها على نفس task_id
 NON_RETRYABLE_ERRORS = frozenset({
@@ -95,6 +99,44 @@ class MeshJobOrchestrator:
                 d = a.get("digest") or f"unique_{a.get('task_id')}"
                 counts[d] = counts.get(d, 0) + 1
         return bool(counts) and max(counts.values()) >= needed
+
+    @staticmethod
+    def _valid_score(v) -> Optional[float]:
+        """درجة موثوقية صالحة في [0,1] أو None (bool/نص/NaN/inf مهملة؛ خارج المدى يُقصّ)."""
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return None
+        return min(1.0, max(0.0, float(v)))
+
+    def _auto_retry_budget(self, workers: List[Dict[str, Any]]) -> int:
+        """ميزانية إعادة المحاولة من الفشل المتوقَّع: ceil(Σ (1 − موثوقية_العامل)).
+
+        الموثوقية من neural_score للعامل (يضيفها rank_workers) وإلا من node.neural_score،
+        ومجهولة/تالفة = 0.5 محايدة. الحدّ الأدنى 1 (= الافتراضي القديم) فلا يقلّ شيء عنه،
+        والسقف NSM_ORCH_AUTO_RETRY_MAX (الافتراضي 3). عمال موثوقون ⇒ 1؛ غير موثوقين ⇒ أكثر.
+        neural_score درجة موثوقية 0..1 (مزيج الشبكة ومعدل النجاح) وليست احتمالاً معايَراً،
+        فالناتج تقدير تقريبي لا ضمان.
+        """
+        try:
+            cap = max(1, int(os.getenv("NSM_ORCH_AUTO_RETRY_MAX", "3")))
+        except ValueError:
+            cap = 3
+        fn = getattr(self.node, "neural_score", None)
+        rep_map = None
+        expected_failures = 0.0
+        for w in workers or []:
+            s = self._valid_score(w.get("neural_score"))
+            if s is None and callable(fn):
+                if rep_map is None:
+                    try:
+                        rep_map = self.node.get_reputation() or {}
+                    except Exception:
+                        rep_map = {}
+                try:
+                    s = self._valid_score(fn(w.get("peer_id") or w.get("id"), rep_map))
+                except Exception:
+                    s = None
+            expected_failures += 1.0 - (0.5 if s is None else s)
+        return max(1, min(cap, math.ceil(round(expected_failures, 6))))
 
     def _rank_workers(
         self,
@@ -405,13 +447,15 @@ class MeshJobOrchestrator:
         strategy: str = STRATEGY_MAJORITY,
         require_capabilities=None,
         timeout_per_task: float = 12.0,
-        retry_failed: int = 1,
+        retry_failed: Any = 1,
         worker_list: Optional[List[Dict[str, Any]]] = None,
         quorum: int = 2,
     ) -> Dict[str, Any]:
         """
         يرسل المهمة إلى عدة عمال ويجمع النتائج ويختار فائزاً.
         كل عامل يحصل على task_id فريد مرتبط بـ job_id.
+        retry_failed: عدد صحيح (الافتراضي 1) أو "auto" ليحسب الميزانية من موثوقية العمال
+        المستهدفين (انظر _auto_retry_budget)؛ القيمة المعتمدة تظهر في التقرير كـ retry_budget.
         """
         strategy = strategy if strategy in ALL_STRATEGIES else STRATEGY_MAJORITY
         job_id = f"job_{uuid.uuid4().hex[:12]}"
@@ -434,6 +478,9 @@ class MeshJobOrchestrator:
             }
             self._jobs[job_id] = report
             return report
+
+        if isinstance(retry_failed, str) and retry_failed.strip().lower() == RETRY_AUTO:
+            retry_failed = self._auto_retry_budget(workers)
 
         attempts: List[Dict[str, Any]] = []
         used_peers = set()
@@ -537,6 +584,7 @@ class MeshJobOrchestrator:
             "attempts_count": len(attempts),
             "success_count": success_count,
             "retries_done": retries_done,
+            "retry_budget": retry_failed,
             "elapsed_ms": round((time.time() - t0) * 1000, 2),
             "quorum_required": quorum_n,
             "quorum_met": quorum_met,
