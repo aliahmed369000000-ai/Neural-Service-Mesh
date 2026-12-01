@@ -72,3 +72,10 @@ export GITHUB_TOKEN=ghp_xxx
 export SCN_N=30000 SCN_EPOCHS=10 SCN_D_MODEL=128 SCN_BATCH=32
 python experiments/surah_chain_network/colab_run_pretrain.py
 ```
+
+## عقد NSM مع نموذج مفتوح الأوزان (Qwen) — `NSM_Colab_Open_Weights_Nodes.ipynb`
+
+- بوابة واحدة `python -m ai.open_weights_gateway` تحمّل نسخة واحدة من النموذج وتكشفها بواجهة OpenAI (`/v1/chat/completions`) محمية بـBearer (`NSM_LOCAL_LLM_KEY`).
+- العقد تستدل عبرها دون تغيير في مسار الاستدلال: `NSM_LOCAL_LLM_URL=http://127.0.0.1:7799/v1` + `NSM_LOCAL_LLM_KEY` + `NSM_LOCAL_MODEL` + `NSM_LLM_PROVIDER_PREF=local`.
+- أول تحميل للأوزان يأخذ دقائق؛ حتى اكتماله ترد البوابة 503 `model_loading`، وعند ازدحام الطابور 429 `gateway_busy`.
+- الإجماع بين العقد على نموذج واحد يكشف الأعطال لا صحة الجواب.

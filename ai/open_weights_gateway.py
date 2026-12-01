@@ -1,0 +1,225 @@
+# -*- coding: utf-8 -*-
+"""
+ai/open_weights_gateway.py — بوابة نموذج مفتوح الأوزان لعقد NSM (Colab/Kaggle/محلي)
+==============================================================================
+تُحمِّل نسخة **واحدة** من نموذج مفتوح الأوزان (الافتراضي Qwen2.5-0.5B-Instruct) وتكشفها
+عبر واجهة متوافقة مع OpenAI (`POST /v1/chat/completions`) محمية بتوكن Bearer. عقد NSM
+(`execute_reasoning_request` ← `LLMFallback`) تستهلكها بلا أي تغيير في مسار الاستدلال:
+
+    NSM_LOCAL_LLM_URL=http://127.0.0.1:7799/v1   # ينتهي بـ /v1 ⇒ صيغة OpenAI
+    NSM_LOCAL_LLM_KEY=<التوكن نفسه>               # يُرسَل كـ Authorization: Bearer
+    NSM_LOCAL_MODEL=Qwen/Qwen2.5-0.5B-Instruct
+    NSM_LLM_PROVIDER_PREF=local                   # اختياري: لا مزوّد سحابي إطلاقاً
+
+التشغيل:
+    NSM_LOCAL_LLM_KEY=... python -m ai.open_weights_gateway --port 7799
+
+ملاحظات تصميم:
+  • نسخة واحدة من النموذج لكل جلسة (لا 28 نسخة) والتوليد متسلسل بقفل واحد؛ الطلبات الزائدة
+    عن --max-queue تُرفض فوراً بـ429 (Retry-After) بدل أن تتراكم وتنتهي مهلتها.
+  • التحميل يجري في الخلفية: /health يعمل فوراً ويُظهر ready=false، و/v1/chat/completions
+    يعيد 503 model_loading حتى يكتمل التحميل.
+  • /health عام ولا يحوي أسراراً؛ كل ما عداه يتطلب Bearer (مقارنة ثابتة الزمن).
+  • لا يُنفَّذ أي كود من النموذج أو من الطلب (trust_remote_code=False)، والبث stream غير مدعوم.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import secrets
+import sys
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from aiohttp import web
+
+logger = logging.getLogger("OpenWeightsGateway")
+
+DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+TOKEN_ENV = "NSM_LOCAL_LLM_KEY"
+MAX_TOTAL_CHARS = 12000
+MAX_NEW_TOKENS_CAP = 512
+_ROLES = {"system", "user", "assistant"}
+
+
+class TransformersBackend:
+    """مولّد HuggingFace transformers. الاستيراد والتحميل كسولان كي تبقى الوحدة خفيفة."""
+
+    def __init__(self, model_id: str = DEFAULT_MODEL):
+        self.model_id = model_id
+        self.device = "unloaded"
+        self.ready = False
+        self._tok = None
+        self._model = None
+
+    def load(self) -> None:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if self.device == "cuda" else torch.float32
+        tok = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=False)
+        kwargs: Dict[str, Any] = {"torch_dtype": dtype, "low_cpu_mem_usage": True}
+        if self.device == "cuda":
+            kwargs["device_map"] = "auto"
+        model = AutoModelForCausalLM.from_pretrained(self.model_id, trust_remote_code=False, **kwargs)
+        if self.device == "cpu":
+            model = model.to("cpu")
+        model.eval()
+        self._tok, self._model = tok, model
+        self.ready = True
+
+    def generate(self, messages: List[Dict[str, str]], max_new_tokens: int,
+                 temperature: float) -> Tuple[str, int, int]:
+        import torch
+
+        tok, model = self._tok, self._model
+        text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = tok(text, return_tensors="pt").to(self.device if self.device != "cuda" else model.device)
+        sample = temperature > 0.05
+        gen_kwargs: Dict[str, Any] = {"max_new_tokens": max_new_tokens, "do_sample": sample,
+                                      "pad_token_id": tok.eos_token_id}
+        if sample:
+            gen_kwargs["temperature"] = temperature
+        with torch.inference_mode():
+            out = model.generate(**inputs, **gen_kwargs)
+        n_in = int(inputs["input_ids"].shape[1])
+        new = out[0][n_in:]
+        return tok.decode(new, skip_special_tokens=True).strip(), n_in, int(new.shape[0])
+
+
+def _err(status: int, code: str, **headers: str) -> web.Response:
+    return web.json_response({"error": {"message": code, "type": code, "code": code}},
+                             status=status, headers=headers or None)
+
+
+def build_app(backend: Any, token: str, *, max_queue: int = 8,
+              max_total_chars: int = MAX_TOTAL_CHARS,
+              max_new_tokens_cap: int = MAX_NEW_TOKENS_CAP,
+              autoload: bool = False) -> web.Application:
+    """يبني تطبيق aiohttp حول أي backend له: model_id, device, ready, generate(messages, n, temp)."""
+    if not token or not str(token).strip():
+        raise ValueError("gateway_token_required")
+    expected = f"Bearer {token}".encode("utf-8")
+    app = web.Application(client_max_size=64 * 1024)
+    state: Dict[str, Any] = {"inflight": 0, "served": 0, "load_error": None}
+    if autoload:   # backend.load() في الخلفية عند الإقلاع (CLI)
+        app.on_startup.append(lambda _app: _load_in_background(backend, state))
+    gen_lock = asyncio.Lock()
+
+    def authed(request: web.Request) -> bool:
+        got = request.headers.get("Authorization", "").encode("utf-8", "replace")
+        return secrets.compare_digest(got, expected)
+
+    async def health(request: web.Request) -> web.Response:
+        return web.json_response({
+            "ok": True, "model": backend.model_id, "device": getattr(backend, "device", "unknown"),
+            "ready": bool(backend.ready), "load_error": state["load_error"],
+            "queue": state["inflight"], "auth": "bearer_required",
+        })
+
+    async def models(request: web.Request) -> web.Response:
+        if not authed(request):
+            return _err(401, "gateway_auth_required")
+        return web.json_response({"object": "list", "data": [
+            {"id": backend.model_id, "object": "model", "owned_by": "open-weights-local"}]})
+
+    async def chat(request: web.Request) -> web.Response:
+        if not authed(request):
+            return _err(401, "gateway_auth_required")
+        try:
+            body = await request.json()
+        except Exception:
+            return _err(400, "invalid_json")
+        if not isinstance(body, dict):
+            return _err(400, "invalid_json")
+        if body.get("stream"):
+            return _err(400, "stream_not_supported")
+        msgs = body.get("messages")
+        if not isinstance(msgs, list) or not 1 <= len(msgs) <= 24:
+            return _err(400, "messages_must_be_list_of_1_to_24")
+        clean: List[Dict[str, str]] = []
+        total = 0
+        for m in msgs:
+            if (not isinstance(m, dict) or m.get("role") not in _ROLES
+                    or not isinstance(m.get("content"), str)):
+                return _err(400, "invalid_message")
+            total += len(m["content"])
+            clean.append({"role": m["role"], "content": m["content"]})
+        if total < 1 or not any(m["content"].strip() for m in clean) or total > max_total_chars:
+            return _err(400, f"messages_total_chars_must_be_1_to_{max_total_chars}")
+        try:
+            raw_max = body.get("max_tokens", body.get("max_completion_tokens", 256))
+            max_new = max(1, min(int(raw_max), max_new_tokens_cap))
+            temperature = max(0.0, min(float(body.get("temperature", 0.0)), 2.0))
+        except (TypeError, ValueError):
+            return _err(400, "invalid_generation_params")
+        if not backend.ready:
+            return _err(503, "model_load_failed" if state["load_error"] else "model_loading",
+                        **{"Retry-After": "10"})
+        if state["inflight"] >= max_queue:
+            return _err(429, "gateway_busy", **{"Retry-After": "5"})
+        state["inflight"] += 1
+        started = time.time()
+        try:
+            async with gen_lock:
+                text, n_in, n_out = await asyncio.to_thread(backend.generate, clean, max_new, temperature)
+        except Exception as exc:  # لا نسرّب تفاصيل داخلية للعميل
+            logger.warning("inference failed: %s: %s", type(exc).__name__, exc)
+            return _err(500, f"inference_failed:{type(exc).__name__}")
+        finally:
+            state["inflight"] -= 1
+        state["served"] += 1
+        return web.json_response({
+            "id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion",
+            "created": int(started), "model": backend.model_id,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                         "finish_reason": "length" if n_out >= max_new else "stop"}],
+            "usage": {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out},
+            "latency_ms": round((time.time() - started) * 1000, 2),
+        })
+
+    app.add_routes([web.get("/health", health), web.get("/v1/models", models),
+                    web.post("/v1/chat/completions", chat)])
+    return app
+
+
+async def _load_in_background(backend: Any, state: Dict[str, Any]) -> None:
+    """يحمّل النموذج في خيط خلفي كي يبدأ /health بالاستجابة فوراً."""
+    if getattr(backend, "ready", False):
+        return
+
+    async def _job() -> None:
+        try:
+            await asyncio.to_thread(backend.load)
+            logger.info("✅ model ready: %s on %s", backend.model_id, getattr(backend, "device", "?"))
+        except Exception as exc:
+            state["load_error"] = type(exc).__name__
+            logger.error("❌ model load failed: %s: %s", type(exc).__name__, exc)
+
+    state["load_task"] = asyncio.ensure_future(_job())
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="NSM open-weights gateway (OpenAI-compatible)")
+    ap.add_argument("--model", default=os.getenv("NSM_LOCAL_MODEL", "").strip() or DEFAULT_MODEL)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=7799)
+    ap.add_argument("--max-queue", type=int, default=8)
+    args = ap.parse_args(argv)
+    token = os.getenv(TOKEN_ENV, "").strip()
+    if not token:
+        print(f"❌ عيّن {TOKEN_ENV} (توكن Bearer) قبل التشغيل — لا نشغّل البوابة بلا مصادقة.", file=sys.stderr)
+        return 2
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    app = build_app(TransformersBackend(args.model), token, max_queue=args.max_queue, autoload=True)
+    print(f"🚀 open-weights gateway: {args.model} on {args.host}:{args.port} (token prefix {token[:4]}…)", flush=True)
+    web.run_app(app, host=args.host, port=args.port, print=None)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

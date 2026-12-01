@@ -1595,6 +1595,12 @@ class LLMFallback:
             ]
         messages.append({"role": "user", "content": query})
 
+        # NSM_LOCAL_LLM_KEY (اختياري): توكن Bearer لخادم محلي محمي (مثل ai/open_weights_gateway)
+        headers = {"Content-Type": "application/json"}
+        _local_key = os.getenv("NSM_LOCAL_LLM_KEY", "").strip()
+        if _local_key:
+            headers["Authorization"] = f"Bearer {_local_key}"
+
         # مهلة صريحة (provider_override="local") تُحترم كما هي — كانت تُرفع دائماً إلى 90ث
         # فتتجاوز مهلة اليد think (15ث). بدون override يبقى السلوك القديم.
         if self._provider_pref_override == "local":
@@ -1612,7 +1618,7 @@ class LLMFallback:
                     "max_tokens":  self.max_tokens,
                     "temperature": max(self.temperature, 0.01),
                 },
-                {"Content-Type": "application/json"},
+                headers,
                 timeout,
             )
             choices = data.get("choices") if isinstance(data, dict) else None
@@ -1630,7 +1636,7 @@ class LLMFallback:
                         "num_predict": self.max_tokens,
                     },
                 },
-                {"Content-Type": "application/json"},
+                headers,
                 timeout,
             )
             text = (data.get("message") or {}).get("content", "").strip()
