@@ -119,6 +119,23 @@ def render_federation_hub():
         _render_join_guide()
 
 
+def breaker_rows(node):
+    """صفوف العمال المعزولين حالياً بقاطع الدائرة (قائمة فارغة إن لم يوجد أو تعذّر القراءة).
+
+    تُقرأ من مُنسِّق طبقة الصحة المرتبطة بالعقدة؛ وهي حالة هذه العقدة وحدها (تمتلئ بعد إرسال
+    مهام منها)، وليست حالة الشبكة كلها.
+    """
+    try:
+        status = node.health_layer.orchestrator().breaker_status()
+    except Exception:
+        return []
+    return [
+        {"العامل": str(pid)[:16], "يعود للاختبار بعد (ث)": info.get("retry_in_s"),
+         "مرات الفتح المتتالية": info.get("opens")}
+        for pid, info in sorted(status.items(), key=lambda kv: kv[1].get("retry_in_s", 0))
+    ]
+
+
 def _tab_status(node, le, guard, ccl, pfl):
     c1, c2, c3, c4 = st.columns(4)
     ident = {}
@@ -150,6 +167,12 @@ def _tab_status(node, le, guard, ccl, pfl):
         st.caption("سياسة الخصوصية: " + str(pfl.stats()))
     if ccl:
         st.caption(f"ذاكرة جماعية: {ccl.memory_snapshot().get('count', 0)} إدخال")
+    with st.expander("🛡️ قاطع الدائرة — العمال المعزولون مؤقتاً"):
+        rows = breaker_rows(node)
+        if rows:
+            st.dataframe(rows, use_container_width=True, hide_index=True)
+        else:
+            st.caption("لا عمال معزولون الآن (الحالة خاصة بهذه العقدة).")
 
 
 def _tab_leader(node, le, guard):
