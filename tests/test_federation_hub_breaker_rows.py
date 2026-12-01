@@ -8,7 +8,7 @@ _stubbed = "streamlit" not in sys.modules
 if _stubbed:
     sys.modules["streamlit"] = types.ModuleType("streamlit")
 try:
-    from ui_pages.federation_hub import breaker_rows  # noqa: E402
+    from ui_pages.federation_hub import breaker_rows, job_store_info  # noqa: E402
 finally:
     if _stubbed:                      # لا نلوّث بقية الاختبارات ببديل streamlit
         sys.modules.pop("streamlit", None)
@@ -60,3 +60,15 @@ def test_empty_when_health_layer_missing_or_broken():
 def test_long_peer_id_truncated():
     rows = breaker_rows(_Node(_Health(_Orch({"x" * 40: {"retry_in_s": 1.0, "opens": 1}}))))
     assert len(rows[0]["العامل"]) == 16
+
+
+def test_job_store_info_reads_orchestrator():
+    class O:
+        def jobs_status(self):
+            return {"stored": 7, "max": 300}
+    assert job_store_info(_Node(_Health(O()))) == (7, 300)
+
+
+def test_job_store_info_none_when_unavailable():
+    assert job_store_info(_Node(None)) is None
+    assert job_store_info(object()) is None

@@ -136,6 +136,15 @@ def breaker_rows(node):
     ]
 
 
+def job_store_info(node):
+    """(المحفوظ، السقف) لسجل مهام المُنسِّق، أو None إن تعذّرت القراءة. السقف 0 = بلا سقف."""
+    try:
+        s = node.health_layer.orchestrator().jobs_status()
+        return int(s["stored"]), int(s["max"])
+    except Exception:
+        return None
+
+
 def _tab_status(node, le, guard, ccl, pfl):
     c1, c2, c3, c4 = st.columns(4)
     ident = {}
@@ -173,6 +182,11 @@ def _tab_status(node, le, guard, ccl, pfl):
             st.dataframe(rows, use_container_width=True, hide_index=True)
         else:
             st.caption("لا عمال معزولون الآن (الحالة خاصة بهذه العقدة).")
+    info = job_store_info(node)
+    if info:
+        stored, cap = info
+        st.caption(f"سجل مهام المُنسِّق: {stored} / {cap if cap else 'بلا سقف'} "
+                   "(عند بلوغ السقف تُقلَّم الأقدم تلقائياً — NSM_ORCH_MAX_JOBS)")
 
 
 def _tab_leader(node, le, guard):

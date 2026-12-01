@@ -47,3 +47,12 @@ def test_no_workers_path_also_capped(monkeypatch):
     for _ in range(5):
         asyncio.run(orch.submit_job("k", {}, n_workers=1))
     assert len(orch._jobs) == 2
+
+
+def test_jobs_status_reports_stored_and_cap(monkeypatch):
+    monkeypatch.setenv("NSM_ORCH_MAX_JOBS", "2")
+    orch = MeshJobOrchestrator(FakeNode())
+    assert orch.jobs_status() == {"stored": 0, "max": 2}
+    for _ in range(4):
+        asyncio.run(orch.submit_job("k", {}, n_workers=1))
+    assert orch.jobs_status() == {"stored": 2, "max": 2}

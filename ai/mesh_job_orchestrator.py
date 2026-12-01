@@ -213,6 +213,10 @@ class MeshJobOrchestrator:
             return 1
         return max(0, int(retry_failed))
 
+    def jobs_status(self) -> Dict[str, int]:
+        """لقطة لسجل المهام: المحفوظ حالياً والسقف (0 = بلا سقف) — للمراقبة/الواجهة."""
+        return {"stored": len(self._jobs), "max": self.max_jobs}
+
     def _rank_workers(
         self,
         require_capabilities=None,
