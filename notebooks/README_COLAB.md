@@ -79,3 +79,5 @@ python experiments/surah_chain_network/colab_run_pretrain.py
 - العقد تستدل عبرها دون تغيير في مسار الاستدلال: `NSM_LOCAL_LLM_URL=http://127.0.0.1:7799/v1` + `NSM_LOCAL_LLM_KEY` + `NSM_LOCAL_MODEL` + `NSM_LLM_PROVIDER_PREF=local`.
 - أول تحميل للأوزان يأخذ دقائق؛ حتى اكتماله ترد البوابة 503 `model_loading`، وعند ازدحام الطابور 429 `gateway_busy`.
 - الإجماع بين العقد على نموذج واحد يكشف الأعطال لا صحة الجواب.
+
+**قياس البوابة على جهازك:** بعد تشغيل البوابة نفّذ `NSM_LOCAL_LLM_KEY=<التوكن> python scripts/bench_open_weights.py --url http://127.0.0.1:7799` لقياس زمن التحميل وتوكن/ث وسلوك الطابور (429)؛ يحفظ إجابات عربية كاملة في `bench_open_weights.json` للمراجعة.

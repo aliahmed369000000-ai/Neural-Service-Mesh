@@ -87,4 +87,5 @@ jobs:
             tests/test_port_zero_peer_filtering.py \
             tests/test_open_weights_gateway.py \
             tests/test_orchestrator_circuit_breaker.py \
-            tests/test_federation_hub_breaker_rows.py
+            tests/test_federation_hub_breaker_rows.py \
+            tests/test_bench_open_weights.py
