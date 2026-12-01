@@ -96,6 +96,17 @@ class MeshJobOrchestrator:
         self.breaker_cooldown_s = float(self._env_int("NSM_ORCH_BREAKER_COOLDOWN_S", 60))
         self.breaker_max_cooldown_s = float(self._env_int("NSM_ORCH_BREAKER_MAX_COOLDOWN_S", 600))
         self._breakers: Dict[str, Dict[str, Any]] = {}
+        # سقف سجل المهام في الذاكرة: كل تقرير يحمل نتائج المحاولات (قد تتضمن نص صفحات ويب)،
+        # والعقدة طويلة العمر فكان القاموس ينمو بلا حد. الأقدم يُقلَّم أولاً (0 = بلا سقف).
+        self.max_jobs = self._env_int("NSM_ORCH_MAX_JOBS", 300)
+
+    def _store_job(self, job_id: str, report: Dict[str, Any]) -> None:
+        """يحفظ تقرير مهمة منتهية ويُقلّم الأقدم عند تجاوز السقف (ترتيب الإدراج = الأقدمية)."""
+        self._jobs.pop(job_id, None)
+        self._jobs[job_id] = report
+        if self.max_jobs > 0:
+            while len(self._jobs) > self.max_jobs:
+                self._jobs.pop(next(iter(self._jobs)), None)
 
     @staticmethod
     def _env_int(name: str, default: int) -> int:
@@ -559,7 +570,7 @@ class MeshJobOrchestrator:
                 "attempts": [],
                 "winner": None,
             }
-            self._jobs[job_id] = report
+            self._store_job(job_id, report)
             return report
 
         retry_failed = self._resolve_retry_budget(retry_failed, workers)
@@ -706,7 +717,7 @@ class MeshJobOrchestrator:
         except Exception as e:
             logger.warning(f"⚠️ persist job decision failed: {e}")
 
-        self._jobs[job_id] = report
+        self._store_job(job_id, report)
         logger.info(
             f"📦 job {job_id} ok={report['ok']} success={report['success_count']}/"
             f"{report['attempts_count']} quorum_met={quorum_met} strategy={strategy}"
@@ -824,7 +835,7 @@ class MeshJobOrchestrator:
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "mode": "local_fallback",
             }
-            self._jobs[job_id] = out
+            self._store_job(job_id, out)
             try:
                 self._persist_job_decision({
                     "job_id": job_id, "kind": "collective_summary", "ok": out["ok"],
@@ -939,7 +950,7 @@ class MeshJobOrchestrator:
             })
         except Exception:
             pass
-        self._jobs[job_id] = out
+        self._store_job(job_id, out)
         logger.info(
             f"📚 collective_summary {job_id} ok={out['ok']} "
             f"sources={out['sources_ok']}/{out['sources_total']}"
@@ -1217,7 +1228,7 @@ class MeshJobOrchestrator:
             })
         except Exception:
             pass
-        self._jobs[job_id] = out
+        self._store_job(job_id, out)
         logger.info(
             f"🔎 collective_search {job_id} ok={out['ok']} hits={out.get('hit_count')} "
             f"corpus={len(corpus)}"
