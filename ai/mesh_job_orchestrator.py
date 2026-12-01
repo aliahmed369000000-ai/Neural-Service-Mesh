@@ -18,7 +18,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger("MeshJobOrchestrator")
 
@@ -32,6 +32,7 @@ NON_RETRYABLE_ERRORS = frozenset({
     "duplicate_rejected",
     "task_cancelled",
     "missing_capabilities",
+    "cancelled_early",   # أُلغي لأن نصاب الاتفاق اكتمل — ليس عيباً في العامل
 })
 
 
@@ -81,6 +82,19 @@ class MeshJobOrchestrator:
         # توزيع متوازٍ لعمال المهمة الواحدة (NSM_ORCH_PARALLEL=0 يعيد التسلسلي القديم)
         self.parallel_dispatch = os.getenv("NSM_ORCH_PARALLEL", "1").strip().lower() not in (
             "0", "false", "no", "off")
+        # خروج مبكر عند اكتمال أغلبية الاتفاق في majority (NSM_ORCH_EARLY_QUORUM=0 يعطّله)
+        self.early_quorum = os.getenv("NSM_ORCH_EARLY_QUORUM", "1").strip().lower() not in (
+            "0", "false", "no", "off")
+
+    @staticmethod
+    def _majority_reached(attempts: List[Dict[str, Any]], needed: int) -> bool:
+        """هل بلغت أكبر كتلة اتفاق (بالـdigest) `needed` نتيجة ناجحة؟"""
+        counts: Dict[str, int] = {}
+        for a in attempts:
+            if a.get("ok") and a.get("result") is not None:
+                d = a.get("digest") or f"unique_{a.get('task_id')}"
+                counts[d] = counts.get(d, 0) + 1
+        return bool(counts) and max(counts.values()) >= needed
 
     def _rank_workers(
         self,
@@ -241,8 +255,12 @@ class MeshJobOrchestrator:
         n_workers: int,
         retry_failed: int,
         timeout: float,
+        stop_when: Optional[Callable[[List[Dict[str, Any]]], bool]] = None,
     ):
         """توزيع متوازٍ مع إطلاق بديل **فور** فشل أي عامل (دون انتظار أبطأ الباقين).
+
+        stop_when(attempts_done): إن أعاد True توقّف الانتظار وأُلغي ما بقي معلّقاً
+        (تظهر محاولاته بـerror="cancelled_early" ولا تُحاسَب على العامل).
 
         يعيد (attempts, retries_done): المحاولات الأولى بترتيب العمال ثم إعادات المحاولة بترتيب إطلاقها.
         الفشل غير القابل للإعادة (NON_RETRYABLE_ERRORS) لا يُعاد، والحدّ الأقصى retry_failed.
@@ -263,6 +281,15 @@ class MeshJobOrchestrator:
         try:
             while pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t in index:
+                        results[index[t]] = t.result()
+                if stop_when is not None:
+                    finished = [r for r in results if r is not None]
+                    finished += [rt.result() for rt in retry_tasks
+                                 if rt.done() and not rt.cancelled()]
+                    if stop_when(finished):
+                        break
                 for t in done:
                     if t not in index:
                         continue
@@ -292,7 +319,17 @@ class MeshJobOrchestrator:
         finally:
             for t in list(pending):
                 t.cancel()
-        return results + [rt.result() for rt in retry_tasks], retries_done
+        for i, r in enumerate(results):
+            if r is None:   # أُلغي مبكراً: محاولة صريحة بدل None كي يبقى الترتيب والتدقيق سليمين
+                w, _k, p = first_jobs[i]
+                results[i] = {
+                    "ok": False, "worker": w.get("peer_id") or w.get("id"),
+                    "host": w.get("host"), "port": w.get("port"),
+                    "task_id": p.get("task_id"), "error": "cancelled_early",
+                    "rtt_ms": None, "result": None, "digest": None,
+                }
+        return (results + [rt.result() for rt in retry_tasks if rt.done() and not rt.cancelled()],
+                retries_done)
 
     def _select_winner(
         self,
@@ -409,12 +446,17 @@ class MeshJobOrchestrator:
             task_payload = dict(payload)
             task_payload["task_id"] = f"{job_id}_w{i}_{uuid.uuid4().hex[:6]}"
             first_jobs.append((w, kind, task_payload))
-        early = self.parallel_dispatch and retry_failed > 0 and len(first_jobs) > 1
+        # أغلبية صريحة من المستهدفين (لا مجرد النصاب) كي لا يمكن لتأخّر الباقين قلب النتيجة
+        stop_when = None
+        if strategy == STRATEGY_MAJORITY and self.early_quorum and len(first_jobs) > 1:
+            needed = max(max(1, int(quorum)), len(first_jobs) // 2 + 1)
+            stop_when = lambda done_atts: self._majority_reached(done_atts, needed)  # noqa: E731
+        early = self.parallel_dispatch and len(first_jobs) > 1 and (retry_failed > 0 or stop_when is not None)
         if early:
             att_list, retries_done = await self._dispatch_with_early_retry(
                 first_jobs, kind, payload, job_id, used_peers,
                 require_capabilities=require_capabilities, n_workers=n_workers,
-                retry_failed=retry_failed, timeout=timeout_per_task)
+                retry_failed=retry_failed, timeout=timeout_per_task, stop_when=stop_when)
             attempts.extend(att_list)
         else:
             attempts.extend(await self._dispatch_many(first_jobs, timeout_per_task))
