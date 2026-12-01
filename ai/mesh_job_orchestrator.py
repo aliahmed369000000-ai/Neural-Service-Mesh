@@ -291,10 +291,10 @@ class MeshJobOrchestrator:
                     if stop_when(finished):
                         break
                 for t in done:
-                    if t not in index:
-                        continue
                     att = t.result()
-                    results[index[t]] = att
+                    if t in index:
+                        results[index[t]] = att
+                    # فشل البديل نفسه يُطلق بديلاً تالياً ما دامت ميزانية retry_failed باقية
                     if (att.get("ok") or retries_done >= retry_failed
                             or (att.get("error") or "unknown") in NON_RETRYABLE_ERRORS):
                         continue
