@@ -89,6 +89,49 @@ class MeshJobOrchestrator:
         # خروج مبكر عند اكتمال أغلبية الاتفاق في majority (NSM_ORCH_EARLY_QUORUM=0 يعطّله)
         self.early_quorum = os.getenv("NSM_ORCH_EARLY_QUORUM", "1").strip().lower() not in (
             "0", "false", "no", "off")
+        # قاطع دائرة لكل عامل: بعد NSM_ORCH_BREAKER_THRESHOLD إخفاقات متتالية قابلة للإعادة
+        # يُعزل العامل NSM_ORCH_BREAKER_COOLDOWN_S ثانية (يتضاعف مع كل انفتاح متتالٍ حتى السقف)،
+        # ثم يُسمح بمحاولة اختبار واحدة. NSM_ORCH_BREAKER_THRESHOLD=0 يعطّله.
+        self.breaker_threshold = self._env_int("NSM_ORCH_BREAKER_THRESHOLD", 3)
+        self.breaker_cooldown_s = float(self._env_int("NSM_ORCH_BREAKER_COOLDOWN_S", 60))
+        self.breaker_max_cooldown_s = float(self._env_int("NSM_ORCH_BREAKER_MAX_COOLDOWN_S", 600))
+        self._breakers: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _env_int(name: str, default: int) -> int:
+        try:
+            return max(0, int(os.getenv(name, str(default))))
+        except ValueError:
+            return default
+
+    # ---------- قاطع الدائرة ----------
+    def _breaker_record(self, peer_id: Optional[str], ok: bool) -> None:
+        """نجاح يغلق القاطع ويصفّر العدّاد؛ إخفاق متتالٍ يفتحه عند بلوغ العتبة (مع تضاعف المهلة)."""
+        if not peer_id or self.breaker_threshold <= 0:
+            return
+        st = self._breakers.setdefault(peer_id, {"fails": 0, "opens": 0, "until": 0.0})
+        if ok:
+            st.update(fails=0, opens=0, until=0.0)
+            return
+        st["fails"] += 1
+        if st["fails"] >= self.breaker_threshold:
+            cooldown = min(self.breaker_max_cooldown_s,
+                           self.breaker_cooldown_s * (2 ** st["opens"]))
+            st["opens"] += 1
+            st["fails"] = 0
+            st["until"] = time.time() + cooldown
+            logger.warning("قاطع الدائرة فُتح للعامل %s لمدة %.0fث", peer_id, cooldown)
+
+    def _breaker_open(self, peer_id: Optional[str]) -> bool:
+        """True أثناء فترة العزل فقط؛ بعد انقضائها يُسمح بمحاولة اختبار (نصف مفتوح)."""
+        st = self._breakers.get(peer_id or "")
+        return bool(st) and time.time() < st["until"]
+
+    def breaker_status(self) -> Dict[str, Dict[str, Any]]:
+        """لقطة للعمال المعزولين حالياً (للمراقبة/الواجهة)."""
+        now = time.time()
+        return {pid: {"retry_in_s": round(st["until"] - now, 1), "opens": st["opens"]}
+                for pid, st in self._breakers.items() if now < st["until"]}
 
     @staticmethod
     def _majority_reached(attempts: List[Dict[str, Any]], needed: int) -> bool:
@@ -164,6 +207,23 @@ class MeshJobOrchestrator:
         require_capabilities=None,
         max_workers: int = 5,
     ) -> List[Dict[str, Any]]:
+        """ترتيب العمال مع تأخير من فُتح قاطعهم إلى آخر القائمة (لا حذفهم).
+
+        من يطلب أول N عمال لا يصله المعزول ما دام هناك سليم يكفي، وإن لم يكفِ السليمون يُستكمل
+        بالمعزولين (فتح آمن) فلا تُصاب الشبكة بالشلل لمجرد أن عمالها تعثّروا معاً."""
+        want = max(1, max_workers)
+        if not self._breakers:
+            return self._rank_workers_raw(require_capabilities, want)
+        pool = self._rank_workers_raw(require_capabilities, want + len(self._breakers))
+        healthy = [w for w in pool if not self._breaker_open(w.get("peer_id") or w.get("id"))]
+        tripped = [w for w in pool if self._breaker_open(w.get("peer_id") or w.get("id"))]
+        return (healthy + tripped)[:want]
+
+    def _rank_workers_raw(
+        self,
+        require_capabilities=None,
+        max_workers: int = 5,
+    ) -> List[Dict[str, Any]]:
         if self.health is not None and hasattr(self.health, "rank_workers"):
             return self.health.rank_workers(
                 require_capabilities=require_capabilities,
@@ -214,6 +274,8 @@ class MeshJobOrchestrator:
         """إرسال لعامل واحد + تدريب المستشار العصبي على النتيجة. أخطاء NON_RETRYABLE
         (عيب في المهمة لا في العامل) لا تُحتسب فشلاً للعامل فلا يُظلَم في ترتيبه."""
         out = await self._dispatch_one_raw(worker, kind, payload, timeout)
+        if out.get("error") not in NON_RETRYABLE_ERRORS:
+            self._breaker_record(out.get("worker"), bool(out.get("ok")))
         rec = getattr(self.node, "record_dispatch_outcome", None)
         if rec is not None and out.get("error") not in NON_RETRYABLE_ERRORS:
             try:

@@ -85,4 +85,5 @@ jobs:
             tests/test_collective_search_reputation.py \
             tests/test_collective_summary.py \
             tests/test_port_zero_peer_filtering.py \
-            tests/test_open_weights_gateway.py
+            tests/test_open_weights_gateway.py \
+            tests/test_orchestrator_circuit_breaker.py
