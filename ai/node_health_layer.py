@@ -388,10 +388,15 @@ class NodeHealthLayer:
         require_capabilities=None,
         max_attempts: int = 3,
         prefer_local_fallback: bool = True,
+        hedge_after_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         يكلّف أفضل عامل؛ عند الفشل ينتقل للتالي.
         يحفظ حالة المهمة في task journal لاستئناف لاحق.
+
+        hedge_after_s (اختياري، الافتراضي None = السلوك التسلسلي القديم): إن لم يردّ العامل
+        خلال هذه المدة يُرسَل الطلب لعامل ثانٍ دون إلغاء الأول (hedged request)، ويفوز أول
+        نجاح ويُلغى الباقي. تحذير: قد تُنفَّذ المهمة مرتين فاستعمله للمهام idempotent فقط.
         """
         from ai import mesh_task_protocol as mt
 
@@ -410,6 +415,13 @@ class NodeHealthLayer:
 
         workers = self.rank_workers(require_capabilities=require_capabilities, max_workers=max_attempts)
         t0 = time.time()
+
+        if hedge_after_s and hedge_after_s > 0 and len(workers[:max_attempts]) > 1:
+            won = await self._race_workers(kind, payload, workers[:max_attempts], float(hedge_after_s),
+                                           journal, task_id, t0)
+            if won is not None:
+                return won
+            workers = []   # كل العمال جُرّبوا داخل السباق؛ انتقل للاحتياطي المحلي/الفشل
 
         for i, w in enumerate(workers[:max_attempts]):
             host, port = w.get("host"), w.get("port")
@@ -484,6 +496,86 @@ class NodeHealthLayer:
             "journal": journal,
         }
         self._log_task(entry)
+        return entry
+
+    async def _race_workers(self, kind: str, payload: Dict[str, Any], workers: List[Dict[str, Any]],
+                            hedge_after_s: float, journal: Dict[str, Any], task_id: str,
+                            t0: float) -> Optional[Dict[str, Any]]:
+        """سباق hedged: يطلق العامل التالي بعد hedge_after_s (أو فور فشل الجميع) ويفوز أول نجاح.
+
+        يعيد entry النجاح، أو None إن فشل كل العمال. خاسرو السباق يُلغون بلا عقوبة سمعة.
+        """
+        cands = [w for w in workers if w.get("host") and w.get("port")]
+        pending: Dict[Any, Any] = {}
+        nxt = 0
+
+        def launch() -> None:
+            nonlocal nxt
+            w = cands[nxt]
+            nxt += 1
+            attempt = {
+                "worker": w.get("peer_id"), "host": w.get("host"), "port": w.get("port"),
+                "selection_score": w.get("selection_score"),
+                "attempt": len(journal["attempts"]) + len(pending) + 1, "hedged": nxt > 1,
+            }
+            fut = asyncio.ensure_future(self.node.dispatch_mesh_task(
+                w["host"], int(w["port"]), kind, payload, target_id=w.get("peer_id"), use_relay=True))
+            pending[fut] = (w, attempt)
+
+        if not cands:
+            return None
+        launch()
+        winner = None
+        try:
+            while pending and winner is None:
+                done, _ = await asyncio.wait(
+                    set(pending), timeout=hedge_after_s if nxt < len(cands) else None,
+                    return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    launch()          # بطيء: أطلق عاملاً إضافياً دون إلغاء الأول
+                    continue
+                for fut in done:
+                    w, attempt = pending.pop(fut)
+                    try:
+                        disp = fut.result()
+                        attempt["dispatch"] = disp
+                        ok = bool(disp.get("ok"))
+                    except Exception as e:  # noqa: BLE001
+                        attempt["error"] = str(e)
+                        ok = False
+                    if ok and winner is None:
+                        winner = (w, attempt, disp)
+                        journal["attempts"].append(attempt)
+                    elif ok:
+                        attempt["superseded"] = True
+                        journal["attempts"].append(attempt)
+                    else:
+                        attempt.setdefault("error", "dispatch_not_ok")
+                        journal["attempts"].append(attempt)
+                        if w.get("peer_id"):
+                            self.node.update_reputation(w["peer_id"], delta=-1, reason="failover_worker_down")
+                if winner is None and not pending and nxt < len(cands):
+                    launch()          # فشل سريع: التالي فوراً دون انتظار المهلة
+        finally:
+            losers = list(pending.items())
+            for fut, (_w, attempt) in losers:
+                fut.cancel()
+                attempt["error"] = "cancelled_hedge_loser"
+                journal["attempts"].append(attempt)
+            if losers:
+                await asyncio.gather(*[f for f, _ in losers], return_exceptions=True)
+        if winner is None:
+            return None
+        w, _attempt, disp = winner
+        journal["status"] = "dispatched"
+        journal["assigned_worker"] = w.get("peer_id")
+        entry = {
+            "task_id": task_id, "kind": kind, "mode": "failover_remote_hedged", "ok": True,
+            "worker": w.get("peer_id"), "attempts": len(journal["attempts"]),
+            "elapsed_ms": round((time.time() - t0) * 1000, 2), "dispatch": disp, "journal": journal,
+        }
+        self._log_task(entry)
+        self.node.update_reputation(w.get("peer_id") or "unknown", delta=1, reason="failover_success")
         return entry
 
     def resume_pending_tasks(self) -> List[Dict[str, Any]]:

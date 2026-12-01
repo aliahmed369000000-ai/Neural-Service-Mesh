@@ -2920,12 +2920,16 @@ class LivingMeshNode:
         """يرسل المهمة ثم **يتدرّب** المستشار العصبي على نتيجتها الفعلية (نجاح/زمن)."""
         t0 = time.monotonic()
         result: Dict[str, Any] = {}
+        cancelled = False
         try:
             result = await self._dispatch_mesh_task_raw(host, port, kind, data, target_id=target_id, **kw)
             return result
+        except asyncio.CancelledError:
+            cancelled = True   # إلغاء من المنسِّق (مثلاً خاسر سباق hedged) ليس فشلاً من العامل
+            raise
         finally:
-            # رفض ناتج عن المهمة نفسها (مكررة/ملغاة/قدرات) لا يُحتسب على العامل
-            if not self._dispatch_not_workers_fault(result):
+            # رفض ناتج عن المهمة نفسها (مكررة/ملغاة/قدرات) أو إلغاؤنا نحن لا يُحتسب على العامل
+            if not cancelled and not self._dispatch_not_workers_fault(result):
                 self.record_dispatch_outcome(
                     host, port, self._dispatch_succeeded(result),
                     (time.monotonic() - t0) * 1000.0, target_id=target_id)
