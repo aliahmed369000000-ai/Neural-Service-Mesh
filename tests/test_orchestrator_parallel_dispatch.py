@@ -1,0 +1,78 @@
+# -*- coding: utf-8 -*-
+"""توزيع عمال المهمة الواحدة بالتوازي: المهل لا تتراكم، الترتيب محفوظ، وفشل عامل لا يُسقط البقية."""
+import asyncio
+import time
+
+from ai.mesh_job_orchestrator import MeshJobOrchestrator, STRATEGY_MAJORITY
+
+WORKERS = [{"peer_id": f"w{i}", "host": "h", "port": i} for i in (1, 2, 3)]
+
+
+class FakeNode:
+    node_id = "orch"
+
+    def __init__(self):
+        self.rep = {}
+
+    def get_reputation(self, pid):
+        return {"score": self.rep.get(pid, 0)}
+
+    def update_reputation(self, pid, delta=1, reason=""):
+        self.rep[pid] = self.rep.get(pid, 0) + int(delta)
+
+
+def _orch(delay=0.2, fail=()):
+    orch = MeshJobOrchestrator(FakeNode())
+    started = []
+
+    async def fake(worker, kind, payload, timeout):
+        wid = worker["peer_id"]
+        started.append(wid)
+        await asyncio.sleep(delay)
+        if wid in fail:
+            raise RuntimeError("boom")
+        return {"ok": True, "worker": wid, "task_id": payload["task_id"], "acked": True, "rtt_ms": 1,
+                "error": None, "result": {"ok": True, "output": "same"}, "digest": "d"}
+
+    orch._dispatch_one = fake  # type: ignore
+    return orch, started
+
+
+def _submit(orch):
+    return asyncio.run(orch.submit_job("inference_request", {"p": 1}, n_workers=3,
+                                       strategy=STRATEGY_MAJORITY, retry_failed=0, worker_list=WORKERS))
+
+
+def test_parallel_timeouts_do_not_accumulate():
+    orch, _ = _orch(delay=0.3)
+    t = time.monotonic()
+    rep = _submit(orch)
+    assert time.monotonic() - t < 0.7          # تسلسلي ≈ 0.9
+    assert rep["ok"] and rep["success_count"] == 3
+
+
+def test_order_and_task_ids_preserved():
+    orch, _ = _orch(delay=0.05)
+    rep = _submit(orch)
+    assert [a["worker"] for a in rep["all_results"]] == ["w1", "w2", "w3"]
+    ids = [a["task_id"] for a in rep["all_results"]]
+    assert len(set(ids)) == 3 and all(f"_w{i}_" in ids[i] for i in range(3))
+
+
+def test_one_worker_exception_does_not_sink_others():
+    orch, _ = _orch(delay=0.01, fail=("w2",))
+    rep = _submit(orch)
+    by = {a["worker"]: a for a in rep["all_results"]}
+    assert by["w2"]["ok"] is False and "RuntimeError" in by["w2"]["error"]
+    assert by["w1"]["ok"] and by["w3"]["ok"] and rep["ok"]
+    assert orch.node.rep["w2"] == -1            # العامل المعطوب يُحاسَب كالسابق
+
+
+def test_env_switch_restores_sequential(monkeypatch):
+    monkeypatch.setenv("NSM_ORCH_PARALLEL", "0")
+    orch, started = _orch(delay=0.1)
+    assert orch.parallel_dispatch is False
+    t = time.monotonic()
+    _submit(orch)
+    assert time.monotonic() - t >= 0.29
+    assert started == ["w1", "w2", "w3"]

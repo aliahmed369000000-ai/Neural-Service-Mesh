@@ -10,8 +10,10 @@ Mesh Job Orchestrator — طبقة إدارة مهام خفيفة فوق Living 
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import os
 import logging
 import time
 import uuid
@@ -76,6 +78,9 @@ class MeshJobOrchestrator:
         self.node = mesh_node
         self.health = health_layer
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        # توزيع متوازٍ لعمال المهمة الواحدة (NSM_ORCH_PARALLEL=0 يعيد التسلسلي القديم)
+        self.parallel_dispatch = os.getenv("NSM_ORCH_PARALLEL", "1").strip().lower() not in (
+            "0", "false", "no", "off")
 
     def _rank_workers(
         self,
@@ -196,6 +201,34 @@ class MeshJobOrchestrator:
             },
         }
 
+    async def _dispatch_many(
+        self,
+        jobs: List[Any],
+        timeout: float,
+    ) -> List[Dict[str, Any]]:
+        """يرسل (worker, kind, payload) لعدة عمال **بالتوازي** ويعيد النتائج بنفس الترتيب.
+
+        كان الإرسال تسلسلياً (await داخل for) فتتراكم المهل: 3 عمال × 12ث = 36ث. لكل عامل
+        task_id فريد فلا تنفيذ مزدوج. استثناء عامل واحد يصبح محاولة فاشلة ولا يُسقط البقية.
+        """
+        if not jobs:
+            return []
+        if not self.parallel_dispatch or len(jobs) == 1:
+            return [await self._dispatch_one(w, k, p, timeout) for w, k, p in jobs]
+        raw = await asyncio.gather(
+            *[self._dispatch_one(w, k, p, timeout) for w, k, p in jobs], return_exceptions=True)
+        out: List[Dict[str, Any]] = []
+        for (w, _k, p), r in zip(jobs, raw):
+            if isinstance(r, BaseException):
+                out.append({
+                    "ok": False, "worker": w.get("peer_id") or w.get("id"),
+                    "host": w.get("host"), "port": w.get("port"), "task_id": p.get("task_id"),
+                    "error": f"{type(r).__name__}: {r}", "rtt_ms": None, "result": None, "digest": None,
+                })
+            else:
+                out.append(r)
+        return out
+
     def _select_winner(
         self,
         attempts: List[Dict[str, Any]],
@@ -304,13 +337,14 @@ class MeshJobOrchestrator:
         used_peers = set()
         t0 = time.time()
 
+        first_jobs = []
         for i, w in enumerate(workers):
             peer = w.get("peer_id") or w.get("id")
             used_peers.add(peer)
             task_payload = dict(payload)
             task_payload["task_id"] = f"{job_id}_w{i}_{uuid.uuid4().hex[:6]}"
-            att = await self._dispatch_one(w, kind, task_payload, timeout_per_task)
-            attempts.append(att)
+            first_jobs.append((w, kind, task_payload))
+        attempts.extend(await self._dispatch_many(first_jobs, timeout_per_task))
 
         # إعادة محاولة للفشل القابل للإعادة على عمال لم يُستخدموا
         failed = [
@@ -718,6 +752,7 @@ class MeshJobOrchestrator:
             for i, doc in enumerate(corpus):
                 shards[i % len(workers)].append(doc)
             attempts = []
+            search_jobs = []
             for i, w in enumerate(workers):
                 docs = shards[i]
                 if not docs:
@@ -734,8 +769,8 @@ class MeshJobOrchestrator:
                     ],
                     "top_k": top_k,
                 }
-                att = await self._dispatch_one(w, mt.KIND_SEARCH, payload, timeout_per_task)
-                attempts.append(att)
+                search_jobs.append((w, mt.KIND_SEARCH, payload))
+            attempts.extend(await self._dispatch_many(search_jobs, timeout_per_task))
         else:
             # محلي على العقدة المنظمة
             local = mt.execute_search_chunk({
