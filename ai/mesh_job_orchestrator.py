@@ -895,6 +895,24 @@ class MeshJobOrchestrator:
         return items[: max(1, limit)]
 
 
+    def _apply_attempt_reputation(self, attempts: List[Dict[str, Any]], job_id: str, tag: str) -> None:
+        """سمعة العمال من نتيجة محاولاتهم في مهمة لا إجماع فيها (كل عامل يعالج شريحة مختلفة).
+
+        نجاح ⇒ +1، وفشل قابل للإعادة ⇒ -1 (نفس أوزان job_ok/job_fail في submit_job). أخطاء
+        NON_RETRYABLE (عيب في المهمة لا في العامل) محايدة فلا يُظلَم العامل. فشل التحديث لا يُسقط المهمة.
+        """
+        for a in attempts:
+            pid = a.get("worker")
+            if not pid:
+                continue
+            try:
+                if a.get("ok"):
+                    self.node.update_reputation(pid, delta=1, reason=f"{tag}_ok:{job_id}")
+                elif (a.get("error") or "unknown") not in NON_RETRYABLE_ERRORS:
+                    self.node.update_reputation(pid, delta=-1, reason=f"{tag}_fail:{job_id}")
+            except Exception:
+                pass
+
     async def _retry_failed_shards(
         self,
         jobs: List[Any],
@@ -1024,6 +1042,7 @@ class MeshJobOrchestrator:
                 require_capabilities=require_capabilities or ["text"],
                 n_workers=n_workers, timeout=timeout_per_task)
             attempts.extend(extra_atts)
+            self._apply_attempt_reputation(attempts, job_id, "search")
         else:
             # محلي على العقدة المنظمة
             local = mt.execute_search_chunk({
