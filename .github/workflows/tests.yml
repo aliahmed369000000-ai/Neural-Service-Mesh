@@ -50,7 +50,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: تثبيت اعتماديات خفيفة
-        run: pip install -q pytest numpy requests scikit-learn ipykernel
+        run: pip install -q pytest numpy requests scikit-learn ipykernel cryptography
       - name: تشغيل pytest
         run: python3 -m pytest -q --tb=line
       - name: فحص صياغي (py_compile)
