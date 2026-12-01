@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import time
 import uuid
@@ -1195,6 +1196,23 @@ def merge_neural_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     return merged
 
 
+def _reasoning_temperature() -> Optional[float]:
+    """حرارة توليد استدلال العقدة من NSM_REASONING_TEMPERATURE (>=0)؛ None = الافتراضي القديم.
+
+    الإجماع اللامركزي بين عقد تستخدم نفس النموذج لا معنى له إن كان كل توليد عيّنة عشوائية
+    (الافتراضي 0.4 يجعل البوابة تأخذ مساراً عشوائياً فتختلف الأجوبة لنفس السؤال، وقد رُصد
+    فعلياً اتفاق 0.33 على Colab). القيمة 0 تعطي توليداً حتمياً فتتطابق أجوبة العقد المتماثلة.
+    """
+    raw = os.getenv("NSM_REASONING_TEMPERATURE", "").strip()
+    if not raw:
+        return None
+    try:
+        t = float(raw)
+    except ValueError:
+        return None
+    return t if t >= 0 and math.isfinite(t) else None
+
+
 def execute_reasoning_request(task: Dict[str, Any], llm_factory=None) -> Dict[str, Any]:
     """استدلال فعلي محدود: يستدعي LLM حياً ويعيد ملخص قرار قابل للتدقيق.
 
@@ -1220,7 +1238,12 @@ def execute_reasoning_request(task: Dict[str, Any], llm_factory=None) -> Dict[st
     if context:
         query += "\n\nسياق موثوق مقدم من المنسّق:\n" + context
     try:
-        llm = llm_factory() if llm_factory else __import__("ai.llm_fallback", fromlist=["LLMFallback"]).LLMFallback()
+        if llm_factory:
+            llm = llm_factory()
+        else:
+            _fb = __import__("ai.llm_fallback", fromlist=["LLMFallback"]).LLMFallback
+            _temp = _reasoning_temperature()
+            llm = _fb() if _temp is None else _fb(temperature=_temp)
         result = llm.generate(query=query, system_prompt=system)
         provider = getattr(getattr(result, "provider", None), "value", str(getattr(result, "provider", "unknown")))
         live = provider != "ckg_synthesis" and not bool(getattr(result, "error", None))

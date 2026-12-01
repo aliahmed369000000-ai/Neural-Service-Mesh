@@ -270,3 +270,23 @@ def test_greedy_kwargs_pass_strict_generation_config_validation():
     GenerationConfig(**{**base, **build_gen_kwargs(32, 0.0, 151643)}).validate(strict=True)
     with pytest.raises(ValueError):   # دليل أن الإصلاح ضروري: بدونه التحقق الصارم يرفض
         GenerationConfig(**{**base, "do_sample": False}).validate(strict=True)
+
+
+def test_reasoning_temperature_env_makes_generation_deterministic(live_gateway, monkeypatch):
+    """بلا NSM_REASONING_TEMPERATURE تُرسَل 0.4 (عيّنة عشوائية)؛ وبها 0 يصير التوليد حتمياً."""
+    port, backend = live_gateway
+    _env(monkeypatch, port)
+    monkeypatch.delenv("NSM_REASONING_TEMPERATURE", raising=False)
+    mt.execute_reasoning_request({"task_id": "d0", "prompt": "اختبار", "require_live": True})
+    monkeypatch.setenv("NSM_REASONING_TEMPERATURE", "0")
+    mt.execute_reasoning_request({"task_id": "d1", "prompt": "اختبار", "require_live": True})
+    default_t, det_t = backend.calls[-2][2], backend.calls[-1][2]
+    assert default_t > 0.05 and det_t <= 0.05
+
+
+def test_reasoning_temperature_env_ignores_garbage(monkeypatch):
+    for bad in ("", "abc", "-1", "nan", "inf"):
+        monkeypatch.setenv("NSM_REASONING_TEMPERATURE", bad)
+        assert mt._reasoning_temperature() is None
+    monkeypatch.setenv("NSM_REASONING_TEMPERATURE", "0.2")
+    assert mt._reasoning_temperature() == 0.2
