@@ -215,19 +215,84 @@ class MeshJobOrchestrator:
             return []
         if not self.parallel_dispatch or len(jobs) == 1:
             return [await self._dispatch_one(w, k, p, timeout) for w, k, p in jobs]
-        raw = await asyncio.gather(
-            *[self._dispatch_one(w, k, p, timeout) for w, k, p in jobs], return_exceptions=True)
-        out: List[Dict[str, Any]] = []
-        for (w, _k, p), r in zip(jobs, raw):
-            if isinstance(r, BaseException):
-                out.append({
-                    "ok": False, "worker": w.get("peer_id") or w.get("id"),
-                    "host": w.get("host"), "port": w.get("port"), "task_id": p.get("task_id"),
-                    "error": f"{type(r).__name__}: {r}", "rtt_ms": None, "result": None, "digest": None,
-                })
-            else:
-                out.append(r)
-        return out
+        return list(await asyncio.gather(*[self._dispatch_safe(w, k, p, timeout) for w, k, p in jobs]))
+
+    async def _dispatch_safe(self, worker: Dict[str, Any], kind: str, payload: Dict[str, Any],
+                             timeout: float) -> Dict[str, Any]:
+        """_dispatch_one بحيث يصبح أي استثناء (عدا الإلغاء) محاولة فاشلة بدل إسقاط الباقين."""
+        try:
+            return await self._dispatch_one(worker, kind, payload, timeout)
+        except Exception as e:  # noqa: BLE001 — CancelledError ليس Exception فيمرّ كما هو
+            return {
+                "ok": False, "worker": worker.get("peer_id") or worker.get("id"),
+                "host": worker.get("host"), "port": worker.get("port"), "task_id": payload.get("task_id"),
+                "error": f"{type(e).__name__}: {e}", "rtt_ms": None, "result": None, "digest": None,
+            }
+
+    async def _dispatch_with_early_retry(
+        self,
+        first_jobs: List[Any],
+        kind: str,
+        payload: Dict[str, Any],
+        job_id: str,
+        used_peers: set,
+        *,
+        require_capabilities,
+        n_workers: int,
+        retry_failed: int,
+        timeout: float,
+    ):
+        """توزيع متوازٍ مع إطلاق بديل **فور** فشل أي عامل (دون انتظار أبطأ الباقين).
+
+        يعيد (attempts, retries_done): المحاولات الأولى بترتيب العمال ثم إعادات المحاولة بترتيب إطلاقها.
+        الفشل غير القابل للإعادة (NON_RETRYABLE_ERRORS) لا يُعاد، والحدّ الأقصى retry_failed.
+        """
+        first = [asyncio.ensure_future(self._dispatch_safe(w, k, p, timeout)) for w, k, p in first_jobs]
+        index = {t: i for i, t in enumerate(first)}
+        results: List[Any] = [None] * len(first)
+        retry_tasks: List[Any] = []
+        pending = set(first)
+        alternates: Optional[List[Dict[str, Any]]] = None
+        retries_done = 0
+
+        async def _retry(w, task_payload, orig_id):
+            att = await self._dispatch_safe(w, kind, task_payload, timeout)
+            att["retry_of"] = orig_id
+            return att
+
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    if t not in index:
+                        continue
+                    att = t.result()
+                    results[index[t]] = att
+                    if (att.get("ok") or retries_done >= retry_failed
+                            or (att.get("error") or "unknown") in NON_RETRYABLE_ERRORS):
+                        continue
+                    if alternates is None:
+                        extra = self._rank_workers(
+                            require_capabilities=require_capabilities,
+                            max_workers=n_workers + retry_failed + 2,
+                        )
+                        alternates = [w for w in extra
+                                      if (w.get("peer_id") or w.get("id")) not in used_peers]
+                    if not alternates:
+                        continue
+                    w = alternates.pop(0)
+                    used_peers.add(w.get("peer_id") or w.get("id"))
+                    task_payload = dict(payload)
+                    task_payload["task_id"] = f"{job_id}_retry_{uuid.uuid4().hex[:6]}"
+                    task_payload["retry_of"] = att.get("task_id")
+                    rt = asyncio.ensure_future(_retry(w, task_payload, att.get("task_id")))
+                    retry_tasks.append(rt)
+                    pending.add(rt)
+                    retries_done += 1
+        finally:
+            for t in list(pending):
+                t.cancel()
+        return results + [rt.result() for rt in retry_tasks], retries_done
 
     def _select_winner(
         self,
@@ -344,15 +409,24 @@ class MeshJobOrchestrator:
             task_payload = dict(payload)
             task_payload["task_id"] = f"{job_id}_w{i}_{uuid.uuid4().hex[:6]}"
             first_jobs.append((w, kind, task_payload))
-        attempts.extend(await self._dispatch_many(first_jobs, timeout_per_task))
+        early = self.parallel_dispatch and retry_failed > 0 and len(first_jobs) > 1
+        if early:
+            att_list, retries_done = await self._dispatch_with_early_retry(
+                first_jobs, kind, payload, job_id, used_peers,
+                require_capabilities=require_capabilities, n_workers=n_workers,
+                retry_failed=retry_failed, timeout=timeout_per_task)
+            attempts.extend(att_list)
+        else:
+            attempts.extend(await self._dispatch_many(first_jobs, timeout_per_task))
 
-        # إعادة محاولة للفشل القابل للإعادة على عمال لم يُستخدموا
+        # إعادة محاولة للفشل القابل للإعادة على عمال لم يُستخدموا (المسار التسلسلي/عامل واحد)
         failed = [
             a for a in attempts
             if not a.get("ok") and (a.get("error") or "unknown") not in NON_RETRYABLE_ERRORS
         ]
-        retries_done = 0
-        if retry_failed > 0 and failed:
+        if not early:
+            retries_done = 0
+        if not early and retry_failed > 0 and failed:
             extra = self._rank_workers(
                 require_capabilities=require_capabilities,
                 max_workers=n_workers + retry_failed + 2,
