@@ -35,7 +35,8 @@ jobs:
             tests/test_training_experience_registry.py \
             tests/test_critical_modules.py \
             tests/test_mesh_network_config.py \
-            tests/test_tunnel_providers.py
+            tests/test_tunnel_providers.py \
+            tests/test_conftest_state_guard.py
 
   full:
     name: pytest + py_compile

@@ -142,3 +142,20 @@ node_activity.log
 # نسخ احتياطية/تالفة يولّدها storage/file_storage.py وقت التشغيل
 *.json.bak
 *.json.corrupt-*
+# حالة وقت التشغيل التي يولّدها تشغيل التطبيق/الاختبارات محلياً — تُنشأ تلقائياً ولا
+# تحتوي مصدراً ثابتاً. (artifacts/model_training/continuous/enabled.flag متتبَّع عمداً
+# فلا يُتجاهل المجلد كله، بل الملف المولَّد فقط.)
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/knowledge/
+data/node_channel.json
+data/node_hands_audit.jsonl
+artifacts/agent_growth/
+artifacts/telemetry/
+artifacts/model_training/continuous/training_triggers.jsonl
+memory/auto_runtime_state.json
+memory/will_state.json
+tests/_tmp_*.db
+tests/_tmp_*.db-shm
+tests/_tmp_*.db-wal
