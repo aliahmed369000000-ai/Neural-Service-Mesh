@@ -1833,6 +1833,25 @@ class LivingMeshNode:
         except Exception as exc:
             logger.debug("neural observe skipped: %s", exc)
 
+    def hedge_delay_s(self, host: str, port: int, target_id: Optional[str] = None) -> float:
+        """مهلة قبل إطلاق عامل إضافي (hedged request) = 3× متوسط كمون القرين المرصود (EMA، وليس p95)،
+        محصورة بين 0.5 و30 ثانية. بلا رصد: NSM_HEDGE_DEFAULT_S (الافتراضي 5)."""
+        try:
+            default = float(os.environ.get("NSM_HEDGE_DEFAULT_S", "5"))
+        except (TypeError, ValueError):
+            default = 5.0
+        default = min(30.0, max(0.5, default))
+        adv = self._advisor()
+        if adv is None:
+            return default
+        try:
+            ema = adv.latency_ema(self._peer_key(host, int(port), target_id))
+        except Exception:
+            return default
+        if ema is None or ema < 0:
+            return default
+        return float(min(30.0, max(0.5, 3.0 * ema / 1000.0)))
+
     def neural_score(self, peer_id: str, rep_all: Optional[Dict[str, Any]] = None) -> Optional[float]:
         """درجة موثوقية القرين 0..1 (مزيج الشبكة العصبية ومعدل النجاح المُلَيَّن)، أو None إن عُطّل المستشار."""
         adv = self._advisor()

@@ -388,12 +388,13 @@ class NodeHealthLayer:
         require_capabilities=None,
         max_attempts: int = 3,
         prefer_local_fallback: bool = True,
-        hedge_after_s: Optional[float] = None,
+        hedge_after_s: Any = None,
     ) -> Dict[str, Any]:
         """
         يكلّف أفضل عامل؛ عند الفشل ينتقل للتالي.
         يحفظ حالة المهمة في task journal لاستئناف لاحق.
 
+        hedge_after_s="auto" يحسبها من كمون أول عامل المرصود (node.hedge_delay_s).
         hedge_after_s (اختياري، الافتراضي None = السلوك التسلسلي القديم): إن لم يردّ العامل
         خلال هذه المدة يُرسَل الطلب لعامل ثانٍ دون إلغاء الأول (hedged request)، ويفوز أول
         نجاح ويُلغى الباقي. تحذير: قد تُنفَّذ المهمة مرتين فاستعمله للمهام idempotent فقط.
@@ -416,7 +417,13 @@ class NodeHealthLayer:
         workers = self.rank_workers(require_capabilities=require_capabilities, max_workers=max_attempts)
         t0 = time.time()
 
-        if hedge_after_s and hedge_after_s > 0 and len(workers[:max_attempts]) > 1:
+        if hedge_after_s == "auto":
+            w0 = workers[0] if workers else {}
+            try:
+                hedge_after_s = self.node.hedge_delay_s(w0.get("host"), int(w0.get("port")), w0.get("peer_id"))
+            except Exception:  # noqa: BLE001
+                hedge_after_s = 5.0
+        if isinstance(hedge_after_s, (int, float)) and hedge_after_s > 0 and len(workers[:max_attempts]) > 1:
             won = await self._race_workers(kind, payload, workers[:max_attempts], float(hedge_after_s),
                                            journal, task_id, t0)
             if won is not None:

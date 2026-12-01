@@ -150,6 +150,12 @@ class NodeNeuralAdvisor:
         with self._lock:
             return float((self._stats.get(node_id) or _NodeStats()).smoothed_success())
 
+    def latency_ema(self, node_id: str) -> Optional[float]:
+        """متوسط الكمون المتحرك (ms) لقرين، أو None إن لم يُرصد بعد."""
+        with self._lock:
+            ema = (self._stats.get(node_id) or _NodeStats()).latency_ema
+        return float(ema) if isinstance(ema, (int, float)) else None
+
     def ranking_score(self, node_id: str, state: Optional[str] = None,
                       reputation: Optional[float] = None, nn_weight: float = 0.5) -> float:
         """درجة للترتيب/التحويل (failover): مزيج من توقّع الشبكة ومعدل النجاح المُلَيَّن.

@@ -92,3 +92,44 @@ def test_cancelled_dispatch_not_recorded_as_worker_failure(tmp_path, monkeypatch
 
     asyncio.run(go())
     assert seen == []
+
+
+# ── hedge تلقائي من الكمون المرصود ─────────────────────────────────────────
+def test_auto_hedge_uses_node_delay(setup, monkeypatch):
+    health, behave, rep, calls, cancelled = setup
+    behave({"w1": (2.0, True), "w2": (0.01, True), "w3": (0.01, True)})
+    seen = []
+    monkeypatch.setattr(health.node, "hedge_delay_s", lambda h, p, t=None: seen.append((h, t)) or 0.05)
+    t = time.monotonic()
+    out = _run(health, hedge_after_s="auto")
+    assert time.monotonic() - t < 1.0
+    assert out["mode"] == "failover_remote_hedged" and out["worker"] == "w2"
+    assert seen == [("w1", "w1")]
+
+
+def test_auto_hedge_falls_back_if_delay_unavailable(setup, monkeypatch):
+    health, behave, rep, calls, _ = setup
+    behave({"w1": (0.0, False), "w2": (0.0, True), "w3": (0.0, True)})
+    monkeypatch.setattr(health.node, "hedge_delay_s", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    out = _run(health, hedge_after_s="auto")   # فشل حساب المهلة ⇒ 5ث افتراضي، والفشل السريع لا ينتظرها
+    assert out["ok"] and out["worker"] == "w2"
+
+
+def test_hedge_delay_from_observed_latency(tmp_path, monkeypatch):
+    monkeypatch.delenv("NSM_HEDGE_DEFAULT_S", raising=False)
+    node = lm.LivingMeshNode(node_id="c", host="127.0.0.1", port=1, data_dir=str(tmp_path))
+    assert node.hedge_delay_s("h", 1, "p") == 5.0                  # بلا رصد
+    node.record_dispatch_outcome("h", 1, True, 2000.0, target_id="p")
+    assert node.hedge_delay_s("h", 1, "p") == pytest.approx(6.0)   # 3 × 2ث
+    node.record_dispatch_outcome("q", 2, True, 10.0, target_id="fast")
+    assert node.hedge_delay_s("q", 2, "fast") == 0.5               # حدّ أدنى
+    node.record_dispatch_outcome("s", 3, True, 60000.0, target_id="slow")
+    assert node.hedge_delay_s("s", 3, "slow") == 30.0              # حدّ أعلى
+
+
+def test_hedge_delay_default_env_and_invalid(tmp_path, monkeypatch):
+    node = lm.LivingMeshNode(node_id="c", host="127.0.0.1", port=1, data_dir=str(tmp_path))
+    monkeypatch.setenv("NSM_HEDGE_DEFAULT_S", "9")
+    assert node.hedge_delay_s("h", 1, "p") == 9.0
+    monkeypatch.setenv("NSM_HEDGE_DEFAULT_S", "abc")
+    assert node.hedge_delay_s("h", 1, "p") == 5.0
