@@ -49,3 +49,27 @@ class DecayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Rep01KneeTests(unittest.TestCase):
+    @staticmethod
+    def _r(score):
+        return LivingMeshNode._rep01({"score": score, "events": [1]})
+
+    def test_linear_up_to_knee_unchanged(self):
+        self.assertEqual(self._r(50), 0.5)
+        self.assertEqual(self._r(80), 0.8)
+
+    def test_continuous_and_strictly_increasing_above_knee(self):
+        xs = [self._r(s) for s in (80, 85, 100, 150, 300, 1000)]
+        self.assertTrue(all(a < b for a, b in zip(xs, xs[1:])), xs)
+        self.assertLess(self._r(79.9999) , self._r(80.0001))
+
+    def test_bounded_below_one_and_distinguishes_high_scores(self):
+        self.assertLess(self._r(300), 1.0)
+        self.assertLessEqual(self._r(1000), 1.0)   # عند قيم هائلة يتشبّع float عند 1.0 (مقبول)
+        self.assertGreater(self._r(300) - self._r(150), 1e-5)
+
+    def test_non_finite_and_negative(self):
+        self.assertIsNone(self._r(float("inf")))
+        self.assertEqual(self._r(-5), 0.0)

@@ -43,7 +43,7 @@ def _health(node):
 # ── تطبيع السمعة ──────────────────────────────────────────────────────────
 @pytest.mark.parametrize("entry,expected", [
     (None, None), ({"score": 0, "events": []}, None), ({"score": 50, "events": [1]}, 0.5),
-    ({"score": 150, "events": [1]}, 1.0), ({"score": -7, "events": [1]}, 0.0),
+    ({"score": 150, "events": [1]}, pytest.approx(0.9996, abs=1e-4)), ({"score": -7, "events": [1]}, 0.0),
     ({"score": "x", "events": [1]}, None),
 ])
 def test_reputation_normalization(entry, expected):

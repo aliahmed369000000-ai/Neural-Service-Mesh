@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -1774,13 +1775,23 @@ class LivingMeshNode:
     def _rep01(entry: Any) -> Optional[float]:
         """سمعة الشبكة (عدد صحيح يبدأ من 0 بلا حد أعلى) → 0..1 كما يفعل MeshBundle
         (score/100). غير المقيَّم (لا أحداث) = None فتأخذ الخاصية قيمتها المحايدة 0.5:
-        كان يُمرَّر الخام فيتشبّع المستشار عند 1.0 لأي سمعة ≥ 1 ويعدّ غير المقيَّم الأسوأ."""
+        كان يُمرَّر الخام فيتشبّع المستشار عند 1.0 لأي سمعة ≥ 1 ويعدّ غير المقيَّم الأسوأ.
+        تطبيع بـ«ركبة»: خطي تماماً حتى 0.8 (score ≤ 80)، وفوقها يُضغط بـtanh نحو 1.0
+        فلا تتشبّع عقدة قديمة عند 1.0 ويبقى الفرق بين الأعلى سمعة مرئياً للشبكة العصبية."""
         if not isinstance(entry, dict) or not entry.get("events"):
             return None
         try:
-            return float(min(1.0, max(0.0, float(entry.get("score") or 0) / 100.0)))
+            x = float(entry.get("score") or 0) / 100.0
         except (TypeError, ValueError):
             return None
+        if not math.isfinite(x):
+            return None
+        if x <= 0.0:
+            return 0.0
+        knee = 0.8
+        if x <= knee:
+            return float(x)
+        return float(knee + (1.0 - knee) * math.tanh((x - knee) / (1.0 - knee)))
 
     def _peer_reputation01(self, nid: str, rep_all: Optional[Dict[str, Any]] = None) -> Optional[float]:
         try:
