@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import logging
 import os
+import re
 import secrets
 import sys
 import time
@@ -45,6 +46,36 @@ MAX_NEW_TOKENS_CAP = 512
 _ROLES = {"system", "user", "assistant"}
 
 
+MIN_TRANSFORMERS = (4, 37)  # معمارية qwen2 غير معروفة قبلها (KeyError: 'qwen2')
+
+
+def check_transformers_version(version: str, minimum: Tuple[int, int] = MIN_TRANSFORMERS) -> None:
+    """يرفض إصدار transformers الأقدم من الحدّ برسالة واضحة بدل KeyError غامض عند تحميل Qwen2."""
+    nums = []
+    for part in str(version).split(".")[:2]:
+        m = re.match(r"\d+", part)
+        if not m:
+            return  # صيغة غير مألوفة (نسخة تطوير): لا نحجب بلا دليل
+        nums.append(int(m.group()))
+    if len(nums) == 2 and tuple(nums) < minimum:
+        raise RuntimeError(
+            f"transformers {version} أقدم من الحد الأدنى {'.'.join(map(str, minimum))} "
+            f"لنماذج Qwen2؛ نفّذ: pip install -U 'transformers>={'.'.join(map(str, minimum))}'")
+
+
+def build_gen_kwargs(max_new_tokens: int, temperature: float, pad_token_id: Optional[int]) -> Dict[str, Any]:
+    """وسائط generate. في المسار الحتمي (temperature<=0.05) تُصفَّر temperature/top_p/top_k صراحةً
+    لأن generation_config لـQwen يحمل 0.7/0.8/20 فتبقى متعارضة مع do_sample=False (تحذير)."""
+    sample = temperature > 0.05
+    kw: Dict[str, Any] = {"max_new_tokens": max_new_tokens, "do_sample": sample,
+                          "pad_token_id": pad_token_id}
+    if sample:
+        kw["temperature"] = temperature
+    else:
+        kw.update(temperature=None, top_p=None, top_k=None)
+    return kw
+
+
 class TransformersBackend:
     """مولّد HuggingFace transformers. الاستيراد والتحميل كسولان كي تبقى الوحدة خفيفة."""
 
@@ -57,8 +88,10 @@ class TransformersBackend:
 
     def load(self) -> None:
         import torch
+        import transformers
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        check_transformers_version(transformers.__version__)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         dtype = torch.float16 if self.device == "cuda" else torch.float32
         tok = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=False)
@@ -79,11 +112,8 @@ class TransformersBackend:
         tok, model = self._tok, self._model
         text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = tok(text, return_tensors="pt").to(self.device if self.device != "cuda" else model.device)
-        sample = temperature > 0.05
-        gen_kwargs: Dict[str, Any] = {"max_new_tokens": max_new_tokens, "do_sample": sample,
-                                      "pad_token_id": tok.eos_token_id}
-        if sample:
-            gen_kwargs["temperature"] = temperature
+        pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        gen_kwargs = build_gen_kwargs(max_new_tokens, temperature, pad)
         with torch.inference_mode():
             out = model.generate(**inputs, **gen_kwargs)
         n_in = int(inputs["input_ids"].shape[1])

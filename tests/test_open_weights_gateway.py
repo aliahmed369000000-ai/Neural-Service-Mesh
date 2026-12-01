@@ -238,3 +238,35 @@ def test_autoload_loads_model_in_background_then_serves():
         late = await c.post("/v1/chat/completions", json=BODY, headers=AUTH)
         return early.status, late.status
     assert _run(b, sc, autoload=True) == (503, 200)
+
+
+# ── قيم Qwen2.5 الحقيقية: المسار الحتمي لا يترك تعارضاً مع generation_config ─────────────
+def test_transformers_version_guard():
+    from ai.open_weights_gateway import check_transformers_version as chk
+    chk("4.37.0"); chk("4.43.1"); chk("5.25.0"); chk("4.38.0.dev0"); chk("weird")
+    with pytest.raises(RuntimeError, match="4.37"):
+        chk("4.36.2")
+    with pytest.raises(RuntimeError):
+        chk("3.9.0")
+
+
+def test_gen_kwargs_greedy_clears_sampling_flags_and_sampling_keeps_temperature():
+    from ai.open_weights_gateway import build_gen_kwargs
+    g = build_gen_kwargs(64, 0.0, 151643)
+    assert g["do_sample"] is False and g["pad_token_id"] == 151643
+    assert g["temperature"] is None and g["top_p"] is None and g["top_k"] is None
+    s = build_gen_kwargs(64, 0.7, 151643)
+    assert s["do_sample"] is True and s["temperature"] == 0.7
+    assert "top_p" not in s and "top_k" not in s       # تبقى قيم generation_config للنموذج
+
+
+def test_greedy_kwargs_pass_strict_generation_config_validation():
+    pytest.importorskip("transformers")
+    from transformers import GenerationConfig
+    from ai.open_weights_gateway import build_gen_kwargs
+    # القيم حرفياً من generation_config.json لـQwen/Qwen2.5-0.5B-Instruct
+    base = dict(bos_token_id=151643, pad_token_id=151643, do_sample=True, eos_token_id=[151645, 151643],
+                repetition_penalty=1.1, temperature=0.7, top_p=0.8, top_k=20)
+    GenerationConfig(**{**base, **build_gen_kwargs(32, 0.0, 151643)}).validate(strict=True)
+    with pytest.raises(ValueError):   # دليل أن الإصلاح ضروري: بدونه التحقق الصارم يرفض
+        GenerationConfig(**{**base, "do_sample": False}).validate(strict=True)
