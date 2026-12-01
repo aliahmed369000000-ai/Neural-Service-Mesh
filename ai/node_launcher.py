@@ -444,7 +444,7 @@ async def handle_submit_job(request):
         strategy=body.get("strategy") or "majority",
         require_capabilities=body.get("require_capabilities"),
         timeout_per_task=float(body.get("timeout_per_task") or remote_task_timeout(kind, 12.0)),
-        retry_failed=int(body.get("retry_failed") or 1),
+        retry_failed=body.get("retry_failed", 1),  # 0 يعطّل الإعادة، و"auto" مدعوم؛ التطبيع داخل المُنسِّق
         quorum=int(body.get("quorum") or 2),
     )
     return web.json_response(report)

@@ -138,6 +138,27 @@ class MeshJobOrchestrator:
             expected_failures += 1.0 - (0.5 if s is None else s)
         return max(1, min(cap, math.ceil(round(expected_failures, 6))))
 
+    def _resolve_retry_budget(self, retry_failed: Any, workers: List[Dict[str, Any]]) -> int:
+        """يحوّل retry_failed إلى عدد صحيح ≥ 0 مهما كان المُدخَل (HTTP/JSON قد يمرّر أي شيء).
+
+        - "auto" (أي حالة أحرف) ⇒ _auto_retry_budget.
+        - عدد صحيح/عشري محدود أو نص رقمي ("2") ⇒ يُقصّ إلى ≥ 0 (0 يعطّل الإعادة صراحةً).
+        - None/bool/NaN/inf/نص غير رقمي ⇒ الافتراضي القديم 1 بدل انهيار المهمة عند `> 0`.
+        """
+        if isinstance(retry_failed, str):
+            text = retry_failed.strip().lower()
+            if text == RETRY_AUTO:
+                return self._auto_retry_budget(workers)
+            try:
+                retry_failed = float(text)
+            except ValueError:
+                return 1
+        if isinstance(retry_failed, bool) or not isinstance(retry_failed, (int, float)):
+            return 1
+        if not math.isfinite(retry_failed):
+            return 1
+        return max(0, int(retry_failed))
+
     def _rank_workers(
         self,
         require_capabilities=None,
@@ -479,8 +500,7 @@ class MeshJobOrchestrator:
             self._jobs[job_id] = report
             return report
 
-        if isinstance(retry_failed, str) and retry_failed.strip().lower() == RETRY_AUTO:
-            retry_failed = self._auto_retry_budget(workers)
+        retry_failed = self._resolve_retry_budget(retry_failed, workers)
 
         attempts: List[Dict[str, Any]] = []
         used_peers = set()
