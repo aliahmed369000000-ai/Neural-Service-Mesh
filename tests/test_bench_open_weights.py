@@ -105,3 +105,43 @@ def test_helpers():
     assert bench.arabic_ratio("مرحبا بالعالم") > 0.99 and bench.arabic_ratio("hello") == 0.0
     assert bench.arabic_ratio("") == 0.0 and bench.pct([], 0.5) is None
     assert bench.pct([1, 2, 3, 4, 100], 0.95) == 100
+
+
+# ── --thinking: مقارنة التفكير بعدمه على الجهاز الحقيقي ─────────────────────────────────────
+class ThinkBackend(Backend):
+    supports_thinking = True
+
+    def __init__(self, raw=None, n_out=7, **kw):
+        super().__init__(**kw)
+        self.raw = raw or "نفحص ACK أولاً</think>\n\nالقرار: افحص ACK أولاً لأنه أرخص فحص ممكن."
+        self.n_out, self.seen = n_out, []
+
+    def generate(self, messages, max_new_tokens, temperature, thinking=None):
+        self.seen.append(thinking)
+        return (self.raw if thinking else self.answer), 5, self.n_out
+
+
+def _bench_think(tmp_path, monkeypatch, backend, *extra):
+    holder, loop = _serve(backend, thinking_budget=50)
+    try:
+        return _bench(holder["port"], tmp_path, monkeypatch, "--burst", "1", *extra)
+    finally:
+        _stop(holder, loop)
+
+
+@pytest.mark.parametrize("flag,expected", [("on", True), ("off", False), ("default", False)])
+def test_thinking_flag_reaches_gateway_and_is_reported(tmp_path, monkeypatch, flag, expected):
+    b = ThinkBackend()
+    code, rep = _bench_think(tmp_path, monkeypatch, b, "--thinking", flag)
+    assert code == 0 and rep["summary"]["thinking"] == flag
+    assert b.seen and all(s is expected for s in b.seen)               # default = سياسة الخادم (مُطفأة)
+    assert all((r["reasoning_chars"] > 0) == expected for r in rep["sequential"])
+    assert rep["summary"]["truncated_thinking"] == 0
+
+
+def test_truncated_thinking_is_counted_and_warned(tmp_path, monkeypatch):
+    b = ThinkBackend(raw="تفكير لم ينتهِ", n_out=10_000)                # n_out ≥ max_new → قُطع قبل الجواب
+    code, rep = _bench_think(tmp_path, monkeypatch, b, "--thinking", "on")
+    n = len(rep["sequential"])
+    assert rep["summary"]["truncated_thinking"] == n and rep["summary"]["empty_answers"] == n
+    assert rep["verdict"].startswith("warn") and code == 0

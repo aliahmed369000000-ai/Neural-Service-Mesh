@@ -49,6 +49,82 @@ _ROLES = {"system", "user", "assistant"}
 
 MIN_TRANSFORMERS = (4, 37)  # معمارية qwen2 غير معروفة قبلها (KeyError: 'qwen2')
 
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+THINKING_BUDGET_ENV = "NSM_GATEWAY_THINKING_BUDGET"
+# رموز إضافية للتفكير تُمنح فوق ما يطلبه العميل للجواب (العقدة ترسل max_tokens≈350 للجواب فقط).
+# 768 ≈ ما يتسع لثلاث عقد مصوّتة تباعاً على نموذج واحد ضمن سقف timeout_s=180 في reasoning_benchmark.
+DEFAULT_THINKING_BUDGET = 768
+
+# (أدنى ذاكرة GPU بالجيجابايت، النموذج): الأكبر الذي يتسع بـfp16 مع هامش لـKV. تقديرات هندسية لا قياسات؛
+# T4 لا يدعم bf16 فتبقى fp16. الدفتر يجرّب السلسلة من الأعلى ويتراجع تلقائياً عند فشل التحميل.
+MODEL_TIERS: Tuple[Tuple[float, str], ...] = (
+    (30.0, "Qwen/Qwen3.5-9B"),
+    (12.0, "Qwen/Qwen3.5-4B"),
+    (5.0, "Qwen/Qwen3.5-2B"),
+)
+
+
+def choose_model(gpu_gb: Optional[float]) -> List[str]:
+    """سلسلة نماذج من الأفضل الذي يتسع في ذاكرة GPU إلى النموذج الصغير الآمن (للتراجع التلقائي).
+    بلا GPU: النموذج الصغير فقط، فنماذج التفكير على CPU أبطأ من أن تُفيد."""
+    chain = [m for gb, m in MODEL_TIERS if gpu_gb is not None and gpu_gb >= gb]
+    return chain + [DEFAULT_MODEL]
+
+
+def detect_gpu_gb() -> Optional[float]:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / 1024 ** 3
+    except Exception:
+        pass
+    return None
+
+
+def template_supports_thinking(tok: Any) -> bool:
+    """هل قالب المحادثة يعرف التفكير (enable_thinking أو وسم <think>)؟ Qwen2.5 لا؛ Qwen3/3.5 وR1 نعم."""
+    tpl = getattr(tok, "chat_template", None)
+    if isinstance(tpl, dict):
+        tpl = " ".join(str(v) for v in tpl.values())
+    return isinstance(tpl, str) and ("enable_thinking" in tpl or THINK_OPEN in tpl)
+
+
+def build_chat_prompt(tok: Any, messages: List[Dict[str, str]], thinking: Optional[bool],
+                      supports_thinking: bool) -> str:
+    """enable_thinking يُمرَّر للقالب فقط إن كان يعرفه وطُلب صراحةً (لا وسائط زائدة لقوالب لا تعرفه)."""
+    kw: Dict[str, Any] = {}
+    if supports_thinking and thinking is not None:
+        kw["enable_thinking"] = bool(thinking)
+    return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **kw)
+
+
+def decode_new_tokens(tok: Any, ids: Any, keep_think: bool) -> str:
+    """فك الرموز الجديدة. مع keep_think تبقى وسوم <think> حتى لو عُدّت «خاصة» (وإلا ضاعت الحدود
+    بين التفكير والجواب) وتُحذف بقية الرموز الخاصة؛ بدونه السلوك القديم تماماً."""
+    if not keep_think:
+        return tok.decode(ids, skip_special_tokens=True).strip()
+    raw = tok.decode(ids, skip_special_tokens=False)
+    for t in sorted(set(getattr(tok, "all_special_tokens", None) or []), key=len, reverse=True):
+        if t not in (THINK_OPEN, THINK_CLOSE):
+            raw = raw.replace(t, "")
+    return raw.strip()
+
+
+def split_reasoning(text: str, thinking: bool = False, truncated: bool = False) -> Tuple[str, str, bool]:
+    """(سلسلة التفكير، الجواب، لم ينتهِ التفكير). بلا هذا الفصل يصل <think>… للعقد كأنه الجواب
+    فيتلوّث الإجماع بين العقد. قالب Qwen يُدرج فتح <think> في الموجِّه فيصل الرد «تفكير</think>جواب»؛
+    وإن قُطع التفكير بسقف الرموز يبقى الجواب فارغاً (فشل نظيف) لا تفكيراً ناقصاً يُعرَض كجواب."""
+    text = text or ""
+    if THINK_CLOSE in text:
+        head, _, tail = text.partition(THINK_CLOSE)
+        return head.replace(THINK_OPEN, "", 1).strip(), tail.strip(), False
+    if THINK_OPEN in text:
+        head, _, tail = text.partition(THINK_OPEN)
+        return tail.strip(), head.strip(), True
+    if thinking and truncated:
+        return text.strip(), "", True
+    return "", text.strip(), False
+
 
 def check_transformers_version(version: str, minimum: Tuple[int, int] = MIN_TRANSFORMERS) -> None:
     """يرفض إصدار transformers الأقدم من الحدّ برسالة واضحة بدل KeyError غامض عند تحميل Qwen2."""
@@ -86,6 +162,11 @@ class TransformersBackend:
         self.ready = False
         self._tok = None
         self._model = None
+        self._supports_thinking = False
+
+    @property
+    def supports_thinking(self) -> bool:
+        return self._supports_thinking
 
     def load(self) -> None:
         import torch
@@ -104,14 +185,15 @@ class TransformersBackend:
             model = model.to("cpu")
         model.eval()
         self._tok, self._model = tok, model
+        self._supports_thinking = template_supports_thinking(tok)
         self.ready = True
 
     def generate(self, messages: List[Dict[str, str]], max_new_tokens: int,
-                 temperature: float) -> Tuple[str, int, int]:
+                 temperature: float, thinking: Optional[bool] = None) -> Tuple[str, int, int]:
         import torch
 
         tok, model = self._tok, self._model
-        text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        text = build_chat_prompt(tok, messages, thinking, self._supports_thinking)
         inputs = tok(text, return_tensors="pt").to(self.device if self.device != "cuda" else model.device)
         pad = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
         gen_kwargs = build_gen_kwargs(max_new_tokens, temperature, pad)
@@ -119,7 +201,7 @@ class TransformersBackend:
             out = model.generate(**inputs, **gen_kwargs)
         n_in = int(inputs["input_ids"].shape[1])
         new = out[0][n_in:]
-        return tok.decode(new, skip_special_tokens=True).strip(), n_in, int(new.shape[0])
+        return decode_new_tokens(tok, new, keep_think=self._supports_thinking), n_in, int(new.shape[0])
 
 
 def _err(status: int, code: str, **headers: str) -> web.Response:
@@ -131,7 +213,9 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
               max_total_chars: int = MAX_TOTAL_CHARS,
               max_new_tokens_cap: int = MAX_NEW_TOKENS_CAP,
               autoload: bool = False, allow_anonymous: bool = False,
-              anon_rate_per_min: int = 30, anon_global_per_min: int = 120) -> web.Application:
+              anon_rate_per_min: int = 30, anon_global_per_min: int = 120,
+              default_thinking: bool = False,
+              thinking_budget: int = DEFAULT_THINKING_BUDGET) -> web.Application:
     """يبني تطبيق aiohttp حول أي backend له: model_id, device, ready, generate(messages, n, temp).
 
     بلا توكن لا يعمل إلا بـallow_anonymous=True صراحةً؛ عندها تُطبَّق حدود طلبات لكل عميل
@@ -185,6 +269,8 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
             "ok": True, "model": backend.model_id, "device": getattr(backend, "device", "unknown"),
             "ready": bool(backend.ready), "load_error": state["load_error"],
             "queue": state["inflight"], "auth": "anonymous" if anonymous else "bearer_required",
+            "thinking": {"supports": bool(getattr(backend, "supports_thinking", False)),
+                         "default": bool(default_thinking), "budget": int(thinking_budget)},
         })
 
     async def models(request: web.Request) -> web.Response:
@@ -220,6 +306,12 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
             clean.append({"role": m["role"], "content": m["content"]})
         if total < 1 or not any(m["content"].strip() for m in clean) or total > max_total_chars:
             return _err(400, f"messages_total_chars_must_be_1_to_{max_total_chars}")
+        ctk = body.get("chat_template_kwargs")
+        req_think: Optional[bool] = None
+        if ctk is not None:   # نقبل enable_thinking فقط؛ لا نمرّر وسائط عشوائية لقالب Jinja
+            if not isinstance(ctk, dict) or not isinstance(ctk.get("enable_thinking", False), bool):
+                return _err(400, "invalid_chat_template_kwargs")
+            req_think = ctk.get("enable_thinking")
         try:
             raw_max = body.get("max_tokens", body.get("max_completion_tokens", 256))
             max_new = max(1, min(int(raw_max), max_new_tokens_cap))
@@ -229,27 +321,44 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
         if not backend.ready:
             return _err(503, "model_load_failed" if state["load_error"] else "model_loading",
                         **{"Retry-After": "10"})
+        supports = bool(getattr(backend, "supports_thinking", False))
+        thinking = supports and bool(default_thinking if req_think is None else req_think)
+        if thinking:   # الطلب يخصّ الجواب؛ التفكير يأخذ ميزانيته الخاصة فلا يلتهم الجواب
+            max_new += max(0, int(thinking_budget))
         if state["inflight"] >= max_queue:
             return _err(429, "gateway_busy", **{"Retry-After": "5"})
         state["inflight"] += 1
         started = time.time()
         try:
             async with gen_lock:
-                text, n_in, n_out = await asyncio.to_thread(backend.generate, clean, max_new, temperature)
+                if supports:   # false صريحة تُطفئ التفكير في القوالب التي تدعمه (الافتراضي: مُطفأ)
+                    text, n_in, n_out = await asyncio.to_thread(
+                        backend.generate, clean, max_new, temperature, thinking)
+                else:
+                    text, n_in, n_out = await asyncio.to_thread(backend.generate, clean, max_new, temperature)
         except Exception as exc:  # لا نسرّب تفاصيل داخلية للعميل
             logger.warning("inference failed: %s: %s", type(exc).__name__, exc)
             return _err(500, f"inference_failed:{type(exc).__name__}")
         finally:
             state["inflight"] -= 1
         state["served"] += 1
-        return web.json_response({
+        reasoning, unfinished = "", False
+        if supports:
+            reasoning, text, unfinished = split_reasoning(text, thinking=thinking, truncated=n_out >= max_new)
+        message: Dict[str, Any] = {"role": "assistant", "content": text}
+        if reasoning:
+            message["reasoning_content"] = reasoning
+        payload: Dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}", "object": "chat.completion",
             "created": int(started), "model": backend.model_id,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                         "finish_reason": "length" if n_out >= max_new else "stop"}],
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": "length" if (n_out >= max_new or unfinished) else "stop"}],
             "usage": {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out},
             "latency_ms": round((time.time() - started) * 1000, 2),
-        })
+        }
+        if supports:
+            payload["nsm_thinking"] = {"enabled": thinking, "unfinished": unfinished}
+        return web.json_response(payload)
 
     app.add_routes([web.get("/health", health), web.get("/v1/models", models),
                     web.post("/v1/chat/completions", chat)])
@@ -274,7 +383,8 @@ async def _load_in_background(backend: Any, state: Dict[str, Any]) -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="NSM open-weights gateway (OpenAI-compatible)")
-    ap.add_argument("--model", default=os.getenv("NSM_LOCAL_MODEL", "").strip() or DEFAULT_MODEL)
+    ap.add_argument("--model", default=os.getenv("NSM_LOCAL_MODEL", "").strip() or DEFAULT_MODEL,
+                    help="معرّف النموذج، أو auto لاختيار الأكبر الذي يتسع في ذاكرة GPU (choose_model)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7799)
     ap.add_argument("--max-queue", type=int, default=8)
@@ -282,14 +392,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                     default=os.getenv("NSM_GATEWAY_NO_AUTH", "").strip() == "1",
                     help="تشغيل بلا توكن (صريح): أي من يعرف الرابط يستهلك النموذج — تُطبَّق حدود طلبات")
     ap.add_argument("--anon-rate-per-min", type=int, default=30, help="حد طلبات العميل/دقيقة بلا توكن")
+    ap.add_argument("--thinking", choices=("on", "off"),
+                    default=os.getenv("NSM_GATEWAY_THINKING", "off").strip().lower() or "off",
+                    help="سياسة التفكير الافتراضية للنماذج التي يدعمها قالبها (الطلب يتجاوزها بـchat_template_kwargs)")
+    ap.add_argument("--thinking-budget", type=int,
+                    default=int(os.getenv(THINKING_BUDGET_ENV, "") or DEFAULT_THINKING_BUDGET),
+                    help="رموز إضافية للتفكير فوق max_tokens المطلوب للجواب")
     args = ap.parse_args(argv)
+    if args.model == "auto":
+        args.model = choose_model(detect_gpu_gb())[0]
     token = "" if args.no_auth else os.getenv(TOKEN_ENV, "").strip()
     if not token and not args.no_auth:
         print(f"❌ عيّن {TOKEN_ENV} (توكن Bearer) قبل التشغيل، أو مرّر --no-auth صراحةً لتشغيل بلا مصادقة.", file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     app = build_app(TransformersBackend(args.model), token, max_queue=args.max_queue, autoload=True,
-                    allow_anonymous=args.no_auth, anon_rate_per_min=args.anon_rate_per_min)
+                    allow_anonymous=args.no_auth, anon_rate_per_min=args.anon_rate_per_min,
+                    default_thinking=args.thinking == "on", thinking_budget=max(0, args.thinking_budget))
     if args.no_auth:
         print("⚠️ وضع بلا مصادقة: أي عميل يصل للرابط يستهلك النموذج "
               f"(حد {args.anon_rate_per_min} طلب/دقيقة لكل عميل).", file=sys.stderr, flush=True)

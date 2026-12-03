@@ -73,3 +73,31 @@ def test_anonymous_exposure_verifies_without_spending_gpu():
     anon = src.split("else:   # بلا توكن")[1].split("except requests")[0]
     assert "/v1/models" in anon and "chat/completions" not in anon   # لا توليد أثناء التحقق
     assert "حد 30 طلب/دقيقة" in src                                    # تحذير صريح للمالك
+
+
+def test_model_is_chosen_by_gpu_with_automatic_fallback():
+    gw = next(s for s in _code() if "def start_gateway" in s)
+    assert "choose_model" in gw and "detect_gpu_gb" in gw
+    assert 'os.environ.get("NSM_LOCAL_MODEL", "").strip()' in gw       # فرض نموذج يدوياً يعطّل الاختيار والتراجع
+    assert "for MODEL_ID in MODEL_CHAIN" in gw and "assert ready" in gw  # يجرّب الأصغر ثم يفشل بوضوح
+    assert "gateway_proc.terminate()" in gw.split("def start_gateway")[1].split("ready, h = False")[0]  # لا بوابة يتيمة
+
+
+def test_thinking_is_explicit_and_budgeted_in_gateway_launch():
+    gw = next(s for s in _code() if "def start_gateway" in s)
+    assert "THINKING = True" in gw and "THINKING_BUDGET = " in gw
+    assert '"--thinking", "on" if THINKING else "off"' in gw and '"--thinking-budget"' in gw
+    assert "reasoning_content" in gw and 'finish_reason' in gw           # يتحقق أن التفكير يُفصل ويُبلَّغ عن انقطاعه
+
+
+def test_reasoning_timeout_stays_within_control_task_limit():
+    src = next(s for s in _code() if "reasoning_benchmark" in s)
+    limit = int(re.search(r"not 1 <= timeout_s <= (\d+)\b",
+                          (NB.parent.parent / "ai" / "node_launcher.py").read_text(encoding="utf-8")
+                          .split('if kind == "reasoning_benchmark":')[1]).group(1))
+    assert int(re.search(r'"timeout_s": (\d+)', src).group(1)) <= limit   # وإلا رفضت العقدة المهمة (HTTP 400)
+
+
+def test_transformers_upgrade_requested_for_new_architectures():
+    inst = next(s for s in _code() if "pip" in s and "transformers" in s)
+    assert '"-U", "transformers>=4.37"' in inst

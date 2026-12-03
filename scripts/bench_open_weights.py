@@ -59,11 +59,14 @@ async def wait_ready(session, base: str, timeout: float) -> Dict[str, Any]:
     return {"ready": False, "timeout_s": timeout, "last_health": last}
 
 
-async def one(session, base: str, headers, model: str, prompt: str, max_tokens: int) -> Dict[str, Any]:
+async def one(session, base: str, headers, model: str, prompt: str, max_tokens: int,
+              thinking: str = "default") -> Dict[str, Any]:
     t0 = time.time()
     body = {"model": model, "max_tokens": max_tokens, "temperature": 0.0,
             "messages": [{"role": "system", "content": "أجب بالعربية بإيجاز."},
                          {"role": "user", "content": prompt}]}
+    if thinking in ("on", "off"):   # default = سياسة البوابة نفسها (لا نتجاوزها)
+        body["chat_template_kwargs"] = {"enable_thinking": thinking == "on"}
     try:
         async with session.post(f"{base}/v1/chat/completions", json=body, headers=headers) as r:
             status, data = r.status, await r.json(content_type=None)
@@ -73,11 +76,14 @@ async def one(session, base: str, headers, model: str, prompt: str, max_tokens: 
     if status != 200:
         code = ((data or {}).get("error") or {}).get("code") if isinstance(data, dict) else None
         return {"ok": False, "status": status, "error": code, "s": round(dt, 3)}
-    text = data["choices"][0]["message"]["content"]
+    choice = data["choices"][0]
+    text = choice["message"]["content"]
+    reasoning = choice["message"].get("reasoning_content") or ""
     n_out = int((data.get("usage") or {}).get("completion_tokens") or 0)
     return {"ok": True, "status": 200, "s": round(dt, 3), "completion_tokens": n_out,
             "tok_per_s": round(n_out / dt, 2) if dt > 0 and n_out else None,
-            "non_empty": bool(text.strip()), "arabic_ratio": round(arabic_ratio(text), 2), "text": text}
+            "non_empty": bool(text.strip()), "arabic_ratio": round(arabic_ratio(text), 2), "text": text,
+            "reasoning_chars": len(reasoning), "finish_reason": choice.get("finish_reason")}
 
 
 async def run(args) -> Dict[str, Any]:
@@ -96,11 +102,12 @@ async def run(args) -> Dict[str, Any]:
             report["verdict"] = "fail: النموذج لم يجهز"
             return report
         model = load.get("model") or "model"
+        thinking = getattr(args, "thinking", "default")
         for _ in range(max(1, args.runs)):
             for p in PROMPTS:
-                report["sequential"].append({"prompt": p, **await one(session, base, headers, model, p, args.max_tokens)})
+                report["sequential"].append({"prompt": p, **await one(session, base, headers, model, p, args.max_tokens, thinking)})
         t0 = time.time()
-        burst = await asyncio.gather(*[one(session, base, headers, model, PROMPTS[i % len(PROMPTS)], args.max_tokens)
+        burst = await asyncio.gather(*[one(session, base, headers, model, PROMPTS[i % len(PROMPTS)], args.max_tokens, thinking)
                                        for i in range(args.burst)])
         wall = time.time() - t0
         ok = [b for b in burst if b["ok"]]
@@ -117,6 +124,10 @@ async def run(args) -> Dict[str, Any]:
         "tok_per_s_median": round(statistics.median(tps), 2) if tps else None,
         "empty_answers": sum(1 for r in seq_ok if not r["non_empty"]),
         "answers_mostly_arabic": sum(1 for r in seq_ok if r["arabic_ratio"] >= 0.6),
+        "thinking": getattr(args, "thinking", "default"),
+        "reasoning_chars_median": statistics.median(r["reasoning_chars"] for r in seq_ok) if seq_ok else None,
+        # انقطع التفكير بسقف الرموز قبل الجواب: ارفع --thinking-budget في البوابة أو عطّل التفكير
+        "truncated_thinking": sum(1 for r in seq_ok if r["finish_reason"] == "length" and not r["non_empty"]),
     }
     bad = len(report["sequential"]) - len(seq_ok)
     report["verdict"] = "ok" if not bad and not report["summary"]["empty_answers"] else f"warn: {bad} فشل، {report['summary']['empty_answers']} فارغة"
@@ -131,6 +142,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--request-timeout", type=float, default=600.0)
+    ap.add_argument("--thinking", choices=("default", "on", "off"), default="default",
+                    help="سياسة التفكير للطلبات: default = سياسة البوابة، on/off = تجاوزها (للمقارنة على جهازك)")
     ap.add_argument("--out", default="bench_open_weights.json")
     args = ap.parse_args(argv)
     report = asyncio.run(run(args))

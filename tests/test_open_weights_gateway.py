@@ -389,3 +389,141 @@ def test_node_reasoning_works_against_anonymous_gateway_without_key(monkeypatch)
     finally:
         asyncio.run_coroutine_threadsafe(holder["runner"].cleanup(), loop).result(10)
         loop.call_soon_threadsafe(loop.stop)
+
+
+# ── نموذج يفكّر: فصل سلسلة التفكير عن الجواب، سياسة التفكير، ميزانية رموز، اختيار النموذج ─────────────
+from ai.open_weights_gateway import (  # noqa: E402
+    DEFAULT_MODEL, build_chat_prompt, choose_model, decode_new_tokens, split_reasoning,
+    template_supports_thinking,
+)
+
+
+class ThinkBackend(FakeBackend):
+    supports_thinking = True
+
+    def __init__(self, raw="", n_out=7, **kw):
+        super().__init__(**kw)
+        self.raw, self.n_out = raw, n_out
+
+    def generate(self, messages, max_new_tokens, temperature, thinking=None):
+        self.calls.append((messages, max_new_tokens, temperature, thinking))
+        return self.raw, 5, self.n_out
+
+
+RAW = "نفحص ACK أولاً لأنه أرخص</think>\n\nالقرار: افحص ACK."
+
+
+def _chat(backend, body=None, **kw):
+    async def sc(c):
+        r = await c.post("/v1/chat/completions", json={**BODY, **(body or {})}, headers=AUTH)
+        return r.status, await r.json()
+    return _run(backend, sc, **kw)
+
+
+def test_split_reasoning_cases():
+    assert split_reasoning("خطة</think>\n\nجواب") == ("خطة", "جواب", False)             # فتح التفكير مُدرَج بالقالب
+    assert split_reasoning("<think>خطة</think>جواب") == ("خطة", "جواب", False)
+    assert split_reasoning("<think>خطة بلا نهاية") == ("خطة بلا نهاية", "", True)        # فُتح ولم يُغلق
+    assert split_reasoning("تفكير مقطوع", thinking=True, truncated=True) == ("تفكير مقطوع", "", True)
+    assert split_reasoning("تفكير مقطوع", thinking=False, truncated=True) == ("", "تفكير مقطوع", False)
+    assert split_reasoning("جواب عادي") == ("", "جواب عادي", False)
+    assert split_reasoning("") == ("", "", False)
+
+
+def test_chat_separates_reasoning_from_answer():
+    status, j = _chat(ThinkBackend(RAW))
+    msg = j["choices"][0]["message"]
+    assert status == 200 and msg["content"] == "القرار: افحص ACK."          # العقدة لا ترى سلسلة التفكير
+    assert msg["reasoning_content"] == "نفحص ACK أولاً لأنه أرخص"
+    assert "</think>" not in msg["content"] and j["choices"][0]["finish_reason"] == "stop"
+
+
+def test_thinking_policy_budget_and_request_override():
+    b = ThinkBackend(RAW)
+    _chat(b, thinking_budget=100)                                              # الافتراضي: مُطفأ
+    assert b.calls[-1][1] == 32 and b.calls[-1][3] is False
+    _chat(b, {"chat_template_kwargs": {"enable_thinking": True}}, thinking_budget=100)
+    assert b.calls[-1][1] == 32 + 100 and b.calls[-1][3] is True               # ميزانية التفكير فوق طلب الجواب
+    _chat(b, default_thinking=True, thinking_budget=100)                       # سياسة الخادم تُطبَّق إن غاب الطلب
+    assert b.calls[-1][1] == 132 and b.calls[-1][3] is True
+    _chat(b, {"chat_template_kwargs": {"enable_thinking": False}}, default_thinking=True, thinking_budget=100)
+    assert b.calls[-1][1] == 32 and b.calls[-1][3] is False                    # الطلب يتغلّب على السياسة
+
+
+def test_truncated_thinking_returns_empty_content_not_polluted_answer():
+    b = ThinkBackend("تفكير طويل لم ينتهِ", n_out=132)                         # n_out == max_new → قُطع
+    status, j = _chat(b, {"chat_template_kwargs": {"enable_thinking": True}}, thinking_budget=100)
+    ch = j["choices"][0]
+    assert status == 200 and ch["message"]["content"] == ""                    # العقدة تعدّه فشلاً نظيفاً فتُعيد على بديل
+    assert ch["message"]["reasoning_content"] == "تفكير طويل لم ينتهِ"
+    assert ch["finish_reason"] == "length" and j["nsm_thinking"] == {"enabled": True, "unfinished": True}
+
+
+def test_invalid_chat_template_kwargs_rejected():
+    for bad in ("x", {"enable_thinking": "yes"}, ["a"]):
+        status, j = _chat(ThinkBackend(RAW), {"chat_template_kwargs": bad})
+        assert status == 400 and j["error"]["code"] == "invalid_chat_template_kwargs"
+
+
+def test_non_thinking_backend_unchanged_and_ignores_thinking_params():
+    b = FakeBackend()                                                           # لا supports_thinking ولا وسيط thinking
+    status, j = _chat(b, {"chat_template_kwargs": {"enable_thinking": True}})
+    msg = j["choices"][0]["message"]
+    assert status == 200 and "reasoning_content" not in msg and "nsm_thinking" not in j
+    assert b.calls[-1][1] == 32 and len(b.calls[-1]) == 3
+
+
+def test_health_reports_thinking_policy():
+    async def sc(c):
+        return await (await c.get("/health")).json()
+    j = _run(ThinkBackend(RAW), sc, thinking_budget=100, default_thinking=True)
+    assert j["thinking"] == {"supports": True, "default": True, "budget": 100}
+
+
+def test_choose_model_chain_by_gpu_memory():
+    assert choose_model(None) == [DEFAULT_MODEL]                               # بلا GPU: لا نموذج تفكير بطيء
+    assert choose_model(4.0) == [DEFAULT_MODEL]
+    assert choose_model(6.0) == ["Qwen/Qwen3.5-2B", DEFAULT_MODEL]
+    assert choose_model(14.7) == ["Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-2B", DEFAULT_MODEL]   # T4
+    assert choose_model(22.5)[0] == "Qwen/Qwen3.5-4B"                          # L4: 9B بـfp16 لا يترك هامشاً للـKV
+    assert choose_model(40.0) == ["Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-2B", DEFAULT_MODEL]
+
+
+class _Tok:
+    all_special_tokens = ["<|im_end|>", "<think>", "</think>"]
+
+    def __init__(self, template=None):
+        self.chat_template, self.kw = template, None
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "خطةجواب" if skip_special_tokens else "<think>خطة</think>جواب<|im_end|>"
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+        self.kw = kw
+        return "PROMPT"
+
+
+def test_template_supports_thinking_detection():
+    assert template_supports_thinking(_Tok("{% if enable_thinking %}x{% endif %}"))
+    assert template_supports_thinking(_Tok("...<think>\n..."))
+    assert template_supports_thinking(_Tok({"default": "a", "tool": "b <think>"}))
+    assert not template_supports_thinking(_Tok("<|im_start|>user"))
+    assert not template_supports_thinking(_Tok(None))
+
+
+def test_decode_keeps_think_tags_but_strips_other_special_tokens():
+    tok = _Tok()
+    assert decode_new_tokens(tok, [1], keep_think=True) == "<think>خطة</think>جواب"   # حتى لو كانت الوسوم "خاصة"
+    assert decode_new_tokens(tok, [1], keep_think=False) == "خطةجواب"                # المسار القديم لم يتغيّر
+
+
+def test_chat_prompt_passes_enable_thinking_only_when_supported():
+    t = _Tok()
+    build_chat_prompt(t, [], thinking=True, supports_thinking=True)
+    assert t.kw == {"enable_thinking": True}
+    build_chat_prompt(t, [], thinking=False, supports_thinking=True)
+    assert t.kw == {"enable_thinking": False}
+    build_chat_prompt(t, [], thinking=True, supports_thinking=False)               # قالب لا يعرفه: لا وسائط زائدة
+    assert t.kw == {}
+    build_chat_prompt(t, [], thinking=None, supports_thinking=True)
+    assert t.kw == {}
