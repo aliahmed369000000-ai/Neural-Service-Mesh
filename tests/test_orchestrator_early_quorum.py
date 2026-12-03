@@ -97,3 +97,68 @@ def test_early_quorum_with_failure_retry_still_works():
     orch._rank_workers = lambda **kw: W  # type: ignore
     rep = _submit(orch, n=3, retry_failed=1)
     assert rep["ok"] and rep["retries_done"] == 0
+
+
+# ── عامل بيزنطي في map_reduce_map: الـdigest كان {"ok": True} فقط فتتساوى النتيجة الخاطئة مع الصحيحة ──
+import pytest  # noqa: E402
+
+from ai import mesh_task_protocol as mt  # noqa: E402
+from ai.mesh_job_orchestrator import _result_digest  # noqa: E402
+
+_OPS = {
+    "wordcount": {"lines": ["a b a", "c d c c"]},
+    "sum": {"lines": ["1 2 3", "4.5"]},
+    "filter": {"lines": ["x y", "y z", "q"], "filter_contains": "y"},
+}
+
+
+def _map(wid, op="wordcount", wrong=False):
+    r = mt.execute_map({"chunk_id": "c", "op": op, "task_id": f"t_{wid}", **_OPS[op]})
+    r["worker_node"] = wid
+    if wrong:
+        r["partial"] = {"counts": {"zzz": 999}, "lines": 9, "sum": -1.0, "count": 0, "kept": ["bad"],
+                        "kept_count": 99, "in_count": 9}
+    return r
+
+
+@pytest.mark.parametrize("op", list(_OPS))
+def test_map_digest_separates_wrong_result_but_ignores_worker_identity(op):
+    a, b = _map("w1", op), _map("w2", op)
+    assert a["task_id"] != b["task_id"]                       # معرّفات فريدة لا تدخل في الاتفاق
+    assert _result_digest(a) == _result_digest(b)             # عاملان سليمان يتفقان
+    assert _result_digest(a) != _result_digest(_map("w3", op, wrong=True))
+
+
+class _RpcNode(FakeNode):
+    """يمرّ الطلب عبر _dispatch_one الحقيقي (فيُحسب الـdigest الحقيقي)؛ w1 بيزنطي وأسرع الجميع."""
+
+    def __init__(self, delays):
+        super().__init__()
+        self.delays = delays
+
+    async def request_from_peer(self, host, port, kind, data, timeout=15.0, **kw):
+        wid = f"w{port}"
+        await asyncio.sleep(self.delays[wid])
+        return {"ok": True, "result": _map(wid, wrong=(wid == "w1")), "acked": True}
+
+
+def _byz_job(orch):
+    return asyncio.run(orch.submit_job(mt.KIND_MAP, {"chunk_id": "c", "op": "wordcount", **_OPS["wordcount"]},
+                                       n_workers=3, strategy=STRATEGY_MAJORITY, quorum=2, retry_failed=0,
+                                       worker_list=W[:3]))
+
+
+def test_byzantine_map_worker_cannot_win_majority():
+    orch = MeshJobOrchestrator(_RpcNode({"w1": 0.01, "w2": 0.04, "w3": 0.07}))
+    rep = _byz_job(orch)
+    assert rep["ok"] and rep["quorum_met"]
+    assert rep["winner"]["worker"] in ("w2", "w3")
+    assert rep["winner"]["result"]["partial"] == _map("x")["partial"]      # النتيجة الصحيحة هي التي فازت
+    assert rep["selection"]["cluster_size"] == 2
+
+
+def test_byzantine_map_worker_cannot_capture_via_reputation():
+    orch = MeshJobOrchestrator(_RpcNode({"w1": 0.01, "w2": 0.04, "w3": 0.07}))
+    winners = [_byz_job(orch)["winner"]["worker"] for _ in range(6)]
+    assert "w1" not in winners
+    assert orch.node.rep.get("w1", 0) == 0 and orch.node.rep["w2"] > 0     # السمعة تذهب للمتفقين الصادقين

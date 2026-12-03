@@ -45,6 +45,10 @@ _SEMANTIC_KEYS = (
     "ok", "output", "error", "modality", "model_hint", "prompt_preview",
     "counts", "mean_loss", "accuracy", "loss", "found", "value",
     "layers_count", "text_out", "summary",
+    # نتيجة map_reduce_map كلها داخل partial (counts/sum/kept…): بدونه كان الـdigest {"ok": True} لأي نتيجة
+    # ناجحة فيتفق عامل بيزنطي مع الصادقين ويفوز ويكسب السمعة. حتمي بين العمال السليمين (قِيس على عقد حقيقية).
+    # sim_chunk وsubmodel_train ما زالا بنفس الثغرة عمداً: انظر ملاحظة الكوميت.
+    "partial",
 )
 
 

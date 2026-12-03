@@ -73,3 +73,13 @@ if __name__ == "__main__":
     test_keyspace()
     test_dispatch()
     print("🏆 mesh task protocol tests passed")
+
+
+def test_reduce_map_wordcount_tie_break_is_order_independent():
+    """التعادل عند حدّ الـ300 كان يُحسم بترتيب الإدراج، فيختلف الناتج الموزَّع عن المحلي بعد JSON مرتّب المفاتيح."""
+    from ai import mesh_task_protocol as mt
+    words = [f"w{i:03d}" for i in range(400)]
+    fwd = [{"ok": True, "partial": {"counts": {w: 1 for w in words}, "lines": 1}}]
+    rev = [{"ok": True, "partial": {"counts": {w: 1 for w in reversed(words)}, "lines": 1}}]
+    a, b = mt.reduce_map_results("wordcount", fwd), mt.reduce_map_results("wordcount", rev)
+    assert a == b and list(a["counts"]) == words[:300] and a["unique"] == 400

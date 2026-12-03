@@ -479,7 +479,8 @@ def reduce_map_results(op: str, results: List[Dict[str, Any]]) -> Dict[str, Any]
         lines += int(p.get("lines") or 0)
         for w, c in (p.get("counts") or {}).items():
             merged[w] = merged.get(w, 0) + int(c)
-    top = dict(sorted(merged.items(), key=lambda kv: -kv[1])[:300])
+    # (-count, word): التعادل عند حدّ الـ300 يُحسم أبجدياً لا بترتيب الإدراج، فيتطابق الناتج الموزَّع مع المحلي
+    top = dict(sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))[:300])
     return {"ok": True, "op": "wordcount", "counts": top, "lines": lines, "unique": len(merged)}
 
 
