@@ -42,3 +42,20 @@ def test_mesh_reasoning_uses_control_task_with_token_and_not_dry_run():
     src = next(s for s in _code() if "reasoning_benchmark" in s)
     assert "X-NSM-Control-Token" in src and '"dry_run": False' in src
     assert "merge_reasoning_results" in src
+
+
+def test_gateway_exposure_is_opt_in_token_guarded_and_verified():
+    src = next(s for s in _code() if "EXPOSE_GATEWAY" in s and "trycloudflare" in s)
+    assert "SHOW_TOKEN = False" in src                         # التوكن لا يُطبع افتراضياً
+    assert "len(GATEWAY_TOKEN) < 24" in src                    # يرفض التوكن الضعيف
+    assert "no_auth.status_code == 401" in src                 # يتحقق عبر الرابط العام
+    assert src.count("_stop_gateway_tunnel()") >= 4            # يُغلق عند أي فشل أمني
+    assert 'f"http://127.0.0.1:{GATEWAY_PORT}"' in src         # النفق يشير للبوابة المحلية فقط
+
+
+def test_exposure_cell_runs_after_gateway_and_cloudflared_install():
+    order = [i for i, s in enumerate(_code()) if any(k in s for k in
+             ("ai.open_weights_gateway", "urlretrieve", "EXPOSE_GATEWAY"))]
+    names = ["ai.open_weights_gateway", "urlretrieve", "EXPOSE_GATEWAY"]
+    pos = [next(i for i, s in enumerate(_code()) if n in s) for n in names]
+    assert pos == sorted(pos)
