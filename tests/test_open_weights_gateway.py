@@ -290,3 +290,102 @@ def test_reasoning_temperature_env_ignores_garbage(monkeypatch):
         assert mt._reasoning_temperature() is None
     monkeypatch.setenv("NSM_REASONING_TEMPERATURE", "0.2")
     assert mt._reasoning_temperature() == 0.2
+
+
+# ── وضع بلا توكن (صريح) + حدود الإساءة ───────────────────────────────────────────────────
+def _run_anon(backend, scenario, **kw):
+    async def go():
+        async with TestClient(TestServer(build_app(backend, "", allow_anonymous=True, **kw))) as c:
+            return await scenario(c)
+    return asyncio.run(go())
+
+
+def test_anonymous_requires_explicit_opt_in():
+    with pytest.raises(ValueError):
+        build_app(FakeBackend(), "")
+    with pytest.raises(ValueError):
+        build_app(FakeBackend(), "  ", allow_anonymous=False)
+
+
+def test_anonymous_serves_without_token_and_health_says_so():
+    async def sc(c):
+        r = await c.post("/v1/chat/completions", json=BODY)
+        m = await c.get("/v1/models")
+        h = await (await c.get("/health")).json()
+        return r.status, m.status, h["auth"]
+    assert _run_anon(FakeBackend(), sc) == (200, 200, "anonymous")
+
+
+def test_anonymous_per_client_rate_limit_and_independent_clients():
+    async def sc(c):
+        a = [(await c.post("/v1/chat/completions", json=BODY, headers={"CF-Connecting-IP": "1.1.1.1"})).status
+             for _ in range(4)]
+        r = await c.post("/v1/chat/completions", json=BODY, headers={"CF-Connecting-IP": "1.1.1.1"})
+        other = await c.post("/v1/chat/completions", json=BODY, headers={"CF-Connecting-IP": "2.2.2.2"})
+        return a, r.status, int(r.headers["Retry-After"]), (await r.json())["error"]["code"], other.status
+    a, st, retry, code, other = _run_anon(FakeBackend(), sc, anon_rate_per_min=4)
+    assert a == [200] * 4 and st == 429 and 1 <= retry <= 61 and code == "rate_limited"
+    assert other == 200                                   # عميل آخر لا يتأثر
+
+
+def test_anonymous_global_limit_stops_ip_rotation():
+    async def sc(c):
+        out = []
+        for i in range(5):
+            out.append((await c.post("/v1/chat/completions", json=BODY,
+                                     headers={"CF-Connecting-IP": f"9.9.9.{i}"})).status)
+        return out
+    assert _run_anon(FakeBackend(), sc, anon_rate_per_min=10, anon_global_per_min=3) == [200, 200, 200, 429, 429]
+
+
+def test_anonymous_invalid_requests_still_validated():
+    b = FakeBackend()
+
+    async def sc(c):
+        r = await c.post("/v1/chat/completions", json={"messages": []})
+        return r.status
+    assert _run_anon(b, sc) == 400 and b.calls == []
+
+
+def test_token_mode_has_no_rate_limit_and_unchanged():
+    async def sc(c):
+        return [(await c.post("/v1/chat/completions", json=BODY, headers=AUTH)).status for _ in range(35)]
+    assert set(_run(FakeBackend(), sc)) == {200}          # الحد يخص الوضع المجهول فقط
+
+
+def test_cli_no_auth_flag_is_explicit(monkeypatch, capsys):
+    import ai.open_weights_gateway as gw
+    monkeypatch.delenv("NSM_LOCAL_LLM_KEY", raising=False)
+    monkeypatch.delenv("NSM_GATEWAY_NO_AUTH", raising=False)
+    assert gw.main(["--port", "0"]) == 2
+    assert "--no-auth" in capsys.readouterr().err
+    seen = {}
+    monkeypatch.setattr(gw.web, "run_app", lambda app, **kw: seen.update(app=app, **kw))
+    monkeypatch.setattr(gw, "TransformersBackend", lambda model: FakeBackend())
+    assert gw.main(["--no-auth", "--port", "0"]) == 0 and "app" in seen
+    assert "بلا مصادقة" in capsys.readouterr().err
+
+
+def test_node_reasoning_works_against_anonymous_gateway_without_key(monkeypatch):
+    backend = FakeBackend()
+    loop = asyncio.new_event_loop()
+    holder, started = {}, threading.Event()
+
+    async def _start():
+        runner = web.AppRunner(build_app(backend, "", allow_anonymous=True))
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        holder["port"], holder["runner"] = site._server.sockets[0].getsockname()[1], runner
+        started.set()
+
+    threading.Thread(target=lambda: (asyncio.set_event_loop(loop), loop.run_until_complete(_start()),
+                                     loop.run_forever()), daemon=True).start()
+    assert started.wait(10)
+    try:
+        _env(monkeypatch, holder["port"], key=None)       # العقدة بلا NSM_LOCAL_LLM_KEY
+        out = mt.execute_reasoning_request({"task_id": "anon1", "prompt": "اختبار", "require_live": True})
+        assert out["ok"] is True and out["live_llm"] is True and out["answer"] == backend.answer
+    finally:
+        asyncio.run_coroutine_threadsafe(holder["runner"].cleanup(), loop).result(10)
+        loop.call_soon_threadsafe(loop.stop)

@@ -59,3 +59,17 @@ def test_exposure_cell_runs_after_gateway_and_cloudflared_install():
     names = ["ai.open_weights_gateway", "urlretrieve", "EXPOSE_GATEWAY"]
     pos = [next(i for i, s in enumerate(_code()) if n in s) for n in names]
     assert pos == sorted(pos)
+
+
+def test_gateway_no_token_is_default_and_explicit_in_launch():
+    gw = next(s for s in _code() if "ai.open_weights_gateway" in s)
+    assert "GATEWAY_REQUIRE_TOKEN = False" in gw
+    assert '*([] if GATEWAY_TOKEN else ["--no-auth"])' in gw      # العلم يُمرَّر صراحةً فقط عند غياب التوكن
+    assert 'NODE_ENV.pop("NSM_LOCAL_LLM_KEY", None)' in gw         # لا مفتاح قديم يتسرب
+
+
+def test_anonymous_exposure_verifies_without_spending_gpu():
+    src = next(s for s in _code() if "EXPOSE_GATEWAY" in s and "trycloudflare" in s)
+    anon = src.split("else:   # بلا توكن")[1].split("except requests")[0]
+    assert "/v1/models" in anon and "chat/completions" not in anon   # لا توليد أثناء التحقق
+    assert "حد 30 طلب/دقيقة" in src                                    # تحذير صريح للمالك

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import logging
 import os
 import re
@@ -129,11 +130,19 @@ def _err(status: int, code: str, **headers: str) -> web.Response:
 def build_app(backend: Any, token: str, *, max_queue: int = 8,
               max_total_chars: int = MAX_TOTAL_CHARS,
               max_new_tokens_cap: int = MAX_NEW_TOKENS_CAP,
-              autoload: bool = False) -> web.Application:
-    """يبني تطبيق aiohttp حول أي backend له: model_id, device, ready, generate(messages, n, temp)."""
-    if not token or not str(token).strip():
+              autoload: bool = False, allow_anonymous: bool = False,
+              anon_rate_per_min: int = 30, anon_global_per_min: int = 120) -> web.Application:
+    """يبني تطبيق aiohttp حول أي backend له: model_id, device, ready, generate(messages, n, temp).
+
+    بلا توكن لا يعمل إلا بـallow_anonymous=True صراحةً؛ عندها تُطبَّق حدود طلبات لكل عميل
+    ولكل البوابة (anon_rate_per_min / anon_global_per_min) لأن لا شيء آخر يمنع الإساءة.
+    """
+    anonymous = not token or not str(token).strip()
+    if anonymous and not allow_anonymous:
         raise ValueError("gateway_token_required")
-    expected = f"Bearer {token}".encode("utf-8")
+    expected = b"" if anonymous else f"Bearer {token}".encode("utf-8")
+    hits: Dict[str, "collections.deque[float]"] = {}
+    global_hits: "collections.deque[float]" = collections.deque()
     app = web.Application(client_max_size=64 * 1024)
     state: Dict[str, Any] = {"inflight": 0, "served": 0, "load_error": None}
     if autoload:   # backend.load() في الخلفية عند الإقلاع (CLI)
@@ -141,14 +150,41 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
     gen_lock = asyncio.Lock()
 
     def authed(request: web.Request) -> bool:
+        if anonymous:
+            return True
         got = request.headers.get("Authorization", "").encode("utf-8", "replace")
         return secrets.compare_digest(got, expected)
+
+    def _client_id(request: web.Request) -> str:
+        fwd = request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For", "")
+        return (fwd.split(",")[0].strip() or request.remote or "unknown")[:64]
+
+    def _rate_limited(request: web.Request) -> Optional[int]:
+        """ثوانٍ للانتظار إن تجاوز العميل (أو البوابة كلها) الحد في آخر 60ث، وإلا None."""
+        if not anonymous:
+            return None
+        now = time.monotonic()
+        while global_hits and now - global_hits[0] > 60:
+            global_hits.popleft()
+        if len(hits) > 2000:                       # لا ينمو القاموس بلا حد
+            for k in [k for k, q in hits.items() if not q or now - q[-1] > 60]:
+                hits.pop(k, None)
+        q = hits.setdefault(_client_id(request), collections.deque())
+        while q and now - q[0] > 60:
+            q.popleft()
+        if len(q) >= anon_rate_per_min:
+            return max(1, int(60 - (now - q[0])) + 1)
+        if len(global_hits) >= anon_global_per_min:
+            return max(1, int(60 - (now - global_hits[0])) + 1)
+        q.append(now)
+        global_hits.append(now)
+        return None
 
     async def health(request: web.Request) -> web.Response:
         return web.json_response({
             "ok": True, "model": backend.model_id, "device": getattr(backend, "device", "unknown"),
             "ready": bool(backend.ready), "load_error": state["load_error"],
-            "queue": state["inflight"], "auth": "bearer_required",
+            "queue": state["inflight"], "auth": "anonymous" if anonymous else "bearer_required",
         })
 
     async def models(request: web.Request) -> web.Response:
@@ -160,6 +196,9 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
     async def chat(request: web.Request) -> web.Response:
         if not authed(request):
             return _err(401, "gateway_auth_required")
+        wait = _rate_limited(request)
+        if wait is not None:
+            return _err(429, "rate_limited", **{"Retry-After": str(wait)})
         try:
             body = await request.json()
         except Exception:
@@ -239,14 +278,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7799)
     ap.add_argument("--max-queue", type=int, default=8)
+    ap.add_argument("--no-auth", action="store_true",
+                    default=os.getenv("NSM_GATEWAY_NO_AUTH", "").strip() == "1",
+                    help="تشغيل بلا توكن (صريح): أي من يعرف الرابط يستهلك النموذج — تُطبَّق حدود طلبات")
+    ap.add_argument("--anon-rate-per-min", type=int, default=30, help="حد طلبات العميل/دقيقة بلا توكن")
     args = ap.parse_args(argv)
-    token = os.getenv(TOKEN_ENV, "").strip()
-    if not token:
-        print(f"❌ عيّن {TOKEN_ENV} (توكن Bearer) قبل التشغيل — لا نشغّل البوابة بلا مصادقة.", file=sys.stderr)
+    token = "" if args.no_auth else os.getenv(TOKEN_ENV, "").strip()
+    if not token and not args.no_auth:
+        print(f"❌ عيّن {TOKEN_ENV} (توكن Bearer) قبل التشغيل، أو مرّر --no-auth صراحةً لتشغيل بلا مصادقة.", file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    app = build_app(TransformersBackend(args.model), token, max_queue=args.max_queue, autoload=True)
-    print(f"🚀 open-weights gateway: {args.model} on {args.host}:{args.port} (token prefix {token[:4]}…)", flush=True)
+    app = build_app(TransformersBackend(args.model), token, max_queue=args.max_queue, autoload=True,
+                    allow_anonymous=args.no_auth, anon_rate_per_min=args.anon_rate_per_min)
+    if args.no_auth:
+        print("⚠️ وضع بلا مصادقة: أي عميل يصل للرابط يستهلك النموذج "
+              f"(حد {args.anon_rate_per_min} طلب/دقيقة لكل عميل).", file=sys.stderr, flush=True)
+    print(f"🚀 open-weights gateway: {args.model} on {args.host}:{args.port} "
+          f"({'بلا توكن' if args.no_auth else 'token prefix ' + token[:4] + '…'})", flush=True)
     web.run_app(app, host=args.host, port=args.port, print=None)
     return 0
 
