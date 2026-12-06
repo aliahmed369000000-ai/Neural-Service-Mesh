@@ -157,14 +157,17 @@ def _env_decimal(name: str, default: str) -> Decimal:
 def policy(net: Network, symbol: str, is_token: bool) -> Dict[str, Decimal]:
     """حد المعاملة والحد اليومي وسقف الرسوم (بوحدات العملة)؛ المتغيرات NSM_WALLET_*_<NET> تتجاوز الافتراضي."""
     key = net.id.upper().replace("-", "_")
+    # الوحدات مختلفة: سقف العملة الأصلية بوحدتها وسقف التوكن بوحدة التوكن. مفتاح واحد للاثنين كان يجعل رفع
+    # NSM_WALLET_MAX_PER_TX_ETHEREUM=100 لإرسال 100 USDC يسمح أيضاً بـ100 ETH؛ فمفتاح التوكن يحمل رمزه.
+    amt_key = f"{key}_{re.sub(r'[^A-Z0-9]', '_', str(symbol).upper())}" if is_token else key
     if net.testnet:
         per_tx, fee = ("1000" if is_token else ("0.1" if net.kind == "btc" else "10")), ("0.01" if net.kind == "btc" else "1")
         mult = 10
     else:
         per_tx, fee = ("25" if is_token else ("0.0005" if net.kind == "btc" else "0.01")), ("0.0005" if net.kind == "btc" else "0.01")
         mult = 3
-    per = _env_decimal(f"NSM_WALLET_MAX_PER_TX_{key}", per_tx)
-    daily = _env_decimal(f"NSM_WALLET_DAILY_MAX_{key}", str(per * mult))
+    per = _env_decimal(f"NSM_WALLET_MAX_PER_TX_{amt_key}", per_tx)
+    daily = _env_decimal(f"NSM_WALLET_DAILY_MAX_{amt_key}", str(per * mult))
     return {"per_tx": per, "daily": daily, "max_fee": _env_decimal(f"NSM_WALLET_MAX_FEE_{key}", fee)}
 
 
@@ -222,24 +225,33 @@ class _State:
         self.ledger_path = self.dir / "ledger.json"
         self.audit_path = self.dir / "audit.jsonl"
 
-    def spent_24h(self, net_id: str, symbol: str) -> Decimal:
+    def _rows(self) -> List[Dict[str, Any]]:
+        """غياب الملف = لا سجلات. وجوده وتعذّر قراءته يرفض الإرسال: القراءة كـ«فارغ» كانت تصفّر الحد اليومي
+        وتمحو التاريخ عند أول تلف (فشل مفتوح)."""
+        if not self.ledger_path.exists():
+            return []
         try:
             rows = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+            if not isinstance(rows, list):
+                raise ValueError("not a list")
+            return rows
         except Exception:
-            rows = []
+            raise WalletError("ledger_unreadable (أصلح أو انقل ledger.json يدوياً؛ لن يُرسَل شيء قبل ذلك)")
+
+    def spent_24h(self, net_id: str, symbol: str) -> Decimal:
+        rows = self._rows()
         cutoff = time.time() - 86400
         return sum((Decimal(r["amount"]) for r in rows
                     if r["net"] == net_id and r["symbol"] == symbol and r["ts"] >= cutoff), Decimal(0))
 
     def record(self, net_id: str, symbol: str, amount: Decimal) -> None:
-        try:
-            rows = json.loads(self.ledger_path.read_text(encoding="utf-8"))
-        except Exception:
-            rows = []
+        rows = self._rows()
         cutoff = time.time() - 7 * 86400
         rows = [r for r in rows if r["ts"] >= cutoff]
         rows.append({"ts": time.time(), "net": net_id, "symbol": symbol, "amount": fmt(amount)})
-        self.ledger_path.write_text(json.dumps(rows), encoding="utf-8")
+        tmp = self.ledger_path.with_name(self.ledger_path.name + ".tmp")
+        tmp.write_text(json.dumps(rows), encoding="utf-8")
+        os.replace(tmp, self.ledger_path)     # ذرّي: انقطاع أثناء الكتابة لا يترك دفتراً نصف مكتوب
 
     def audit(self, event: Dict[str, Any]) -> None:
         event = {"ts": time.time(), **event}
@@ -527,6 +539,15 @@ class Wallet:
 
     def transfer(self, net_id: str, to: str, amount: Any, token: Optional[str] = None, *,
                  dry_run: bool = True, confirm: str = "", wait: int = 0) -> Dict[str, Any]:
+        if dry_run:
+            return self._transfer(net_id, to, amount, token, dry_run=True, confirm=confirm, wait=wait)
+        # الإرسال الفعلي يُسلسَل كاملاً (nonce ← فحص الحدود ← بث ← تسجيل): الواجهة تنفّذ كل طلب في خيط
+        # (asyncio.to_thread)، وفحص الحد اليومي خارج القفل كان يسمح لمعاملتين متزامنتين بتجاوزه معاً.
+        with _LOCK:
+            return self._transfer(net_id, to, amount, token, dry_run=False, confirm=confirm, wait=wait)
+
+    def _transfer(self, net_id: str, to: str, amount: Any, token: Optional[str], *,
+                  dry_run: bool, confirm: str, wait: int) -> Dict[str, Any]:
         net = self._net(net_id)
         ad = self.adapter(net_id)
         sender, key = ad.derive(self._sec())
@@ -567,11 +588,15 @@ class Wallet:
             result["problems"] = ["confirmation_phrase_mismatch"]
             self.state.audit({"event": "transfer_refused", "network": net_id, "reason": "confirmation_phrase_mismatch"})
             return result
-        with _LOCK:
-            txid = ad.sign_and_send(plan, key)
-            self.state.record(net_id, symbol, amt)
+        txid = ad.sign_and_send(plan, key)
         result.update({"broadcast": True, "txid": txid, "explorer": net.explorer_tx + txid.removeprefix("0x")
                        if net.kind == "btc" else net.explorer_tx + txid})
+        try:
+            self.state.record(net_id, symbol, amt)
+        except Exception as exc:    # المعاملة خرجت فعلاً: لا نرمي استثناءً يوهم بالفشل فيُعاد الإرسال
+            result["warning"] = "ledger_write_failed"
+            logger.error("wallet ledger write failed after broadcast (%s): سجّل %s %s يدوياً", type(exc).__name__,
+                         fmt(amt), symbol)
         if wait and net.kind == "evm":
             try:
                 rc = ad.w3.eth.wait_for_transaction_receipt(txid, timeout=wait)

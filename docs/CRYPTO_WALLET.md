@@ -24,6 +24,9 @@ python -m ai.crypto_wallet send sepolia 0xDEST 0.01 --broadcast      # بث فع
 - **dry-run افتراضي**؛ البث يحتاج `--broadcast` (أو `"broadcast": true` في الواجهة).
 - **mainnet مغلق:** يتطلب معاً `NSM_WALLET_ALLOW_MAINNET=1` + عنوان الوجهة في `NSM_WALLET_ALLOWLIST` + `--confirm "CONFIRM <net> <amount> <symbol> TO <address>"` (العبارة تظهر في نتيجة dry-run). هذا حاجز ضد الخطأ والإرسال الآلي لا مصادقة.
 - **حدود:** لكل معاملة ويومية وسقف رسوم (`NSM_WALLET_MAX_PER_TX_<NET>` / `NSM_WALLET_DAILY_MAX_<NET>` / `NSM_WALLET_MAX_FEE_<NET>`). الافتراضي في mainnet صغير عمداً (مثلاً 0.01 ETH للمعاملة).
+  - **العملة الأصلية بوحدتها، والتوكن بمفتاح برمزه:** `NSM_WALLET_MAX_PER_TX_<NET>_<SYMBOL>` و`NSM_WALLET_DAILY_MAX_<NET>_<SYMBOL>` (مثل `NSM_WALLET_MAX_PER_TX_ETHEREUM_USDC`). المفتاح بالشبكة وحدها لا يسري على التوكنات (وحدات مختلفة: رفعه لإرسال 100 USDC كان سيسمح بـ100 ETH). سقف الرسوم بالعملة الأصلية دائماً. الافتراضي للتوكن في mainnet 25 وحدة بصرف النظر عن سعره (WBTC مثلاً غالٍ جداً) فعيّن سقفاً صريحاً لكل توكن تستخدمه.
+  - الإرسال الفعلي يُسلسَل بقفل واحد (nonce ← فحص الحدود ← بث ← تسجيل) فلا تتجاوز معاملتان متزامنتان الحد اليومي.
+  - دفتر `ledger.json` الذي يتعذّر قراءته يرفض الإرسال (`ledger_unreadable`) ولا يُعامَل كفارغاً؛ والكتابة ذرّية. وإن فشل التسجيل بعد بثّ المعاملة تعود النتيجة بـ`warning: ledger_write_failed` بدل استثناء يوهم بالفشل.
 - يُتحقق أن `chain_id` للـRPC يطابق الشبكة، والعناوين (checksum / الشبكة)، والعنوان الصفري مرفوض، والمبلغ نص `Decimal` لا `float`.
 - المفتاح من ملف بصلاحية 600 أو متغير بيئة، ولا يُطبع ولا يدخل سجل التدقيق (`~/.nsm_wallet/audit.jsonl`) ولا الدفتر.
 

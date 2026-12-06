@@ -1,0 +1,4 @@
+# اختبارات المحفظة تعمل على سلسلة EVM حقيقية في الذاكرة (eth-tester) وعقد ERC-20 حقيقي (vyper)؛ بدونهما تُتخطّى بصمت
+-r requirements-wallet.txt
+web3[tester]==8.0.0
+vyper==0.4.3

@@ -89,4 +89,31 @@ jobs:
             tests/test_orchestrator_circuit_breaker.py \
             tests/test_orchestrator_job_cap.py \
             tests/test_federation_hub_breaker_rows.py \
-            tests/test_bench_open_weights.py
+            tests/test_bench_open_weights.py \
+            tests/test_mesh_task_protocol.py \
+            tests/test_open_weights_notebook.py
+
+  wallet:
+    # المحفظة تتعامل مع أموال حقيقية. اختباراتها تعتمد على eth-tester وvyper (غير مثبّتتين في أي مهمة أخرى)
+    # وكانت تُتخطّى بصمت بـimportorskip فلا يعمل منها شيء؛ لذلك يفشل هذا الخطوة صراحةً إن تُخطّي أي اختبار.
+    name: اختبارات المحفظة (سلسلة EVM محلية حقيقية)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: تثبيت اعتماديات المحفظة والاختبار
+        run: pip install -q pytest numpy aiohttp requests cryptography -r requirements-wallet-test.txt
+      - name: اختبارات المحفظة (بلا تخطٍّ صامت)
+        run: |
+          python3 -m pytest -q --tb=line -rs \
+            tests/test_wallet_safety.py \
+            tests/test_crypto_wallet.py \
+            tests/test_wallet_api.py | tee wallet_tests.log
+          if grep -q "SKIPPED" wallet_tests.log; then
+            echo "::error::تُخطّيت اختبارات المحفظة (تبعية ناقصة) — لا نقبل نجاحاً بلا تشغيل"
+            exit 1
+          fi
