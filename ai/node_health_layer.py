@@ -381,6 +381,27 @@ class NodeHealthLayer:
     # ------------------------------------------------------------------
     # #7 استمرار المهام عند سقوط عامل (failover)
     # ------------------------------------------------------------------
+    def _bump_reputation(self, peer_id: Optional[str], delta: int, reason: str) -> None:
+        """دفتر السمعة ثانوي: فشله (قفل ملف/قرص) لا يجوز أن يُسقط مهمة نُفّذت فعلاً أو يكرّر إرسالها.
+
+        بلا معرّف عامل لا شيء يُسجَّل (كان يُكافأ معرّف وهمي "unknown" فيُلوَّث الدفتر).
+        """
+        if not peer_id:
+            return
+        try:
+            self.node.update_reputation(peer_id, delta=delta, reason=reason)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("reputation update skipped (%s %+d): %s", peer_id, delta, exc)
+
+    def _worker_at_fault(self, disp: Any) -> bool:
+        """هل يُحتسب فشل هذا الإرسال على العامل؟ رفض ناتج عن المهمة نفسها (مكررة/ملغاة/قدرات)
+        لا يُعاقَب عليه العامل، بنفس قاعدة dispatch_mesh_task وMeshJobOrchestrator."""
+        fn = getattr(self.node, "_dispatch_not_workers_fault", None)
+        try:
+            return not (callable(fn) and fn(disp))
+        except Exception:  # noqa: BLE001
+            return True
+
     async def submit_with_failover(
         self,
         kind: str,
@@ -462,15 +483,15 @@ class NodeHealthLayer:
                         "journal": journal,
                     }
                     self._log_task(entry)
-                    self.node.update_reputation(w.get("peer_id") or "unknown", delta=1, reason="failover_success")
+                    self._bump_reputation(w.get("peer_id"), 1, "failover_success")
                     return entry
                 attempt["error"] = "dispatch_not_ok"
             except Exception as e:
                 attempt["error"] = str(e)
             journal["attempts"].append(attempt)
-            # عامل ساقط — خفّض سمعته قليلاً
-            if w.get("peer_id"):
-                self.node.update_reputation(w["peer_id"], delta=-1, reason="failover_worker_down")
+            # عامل ساقط — خفّض سمعته قليلاً (إلا إن كان الرفض من المهمة نفسها)
+            if self._worker_at_fault(attempt.get("dispatch")):
+                self._bump_reputation(w.get("peer_id"), -1, "failover_worker_down")
 
         # كل العمال فشلوا — تنفيذ محلي كاستمرارية
         if prefer_local_fallback:
@@ -559,8 +580,8 @@ class NodeHealthLayer:
                     else:
                         attempt.setdefault("error", "dispatch_not_ok")
                         journal["attempts"].append(attempt)
-                        if w.get("peer_id"):
-                            self.node.update_reputation(w["peer_id"], delta=-1, reason="failover_worker_down")
+                        if self._worker_at_fault(attempt.get("dispatch")):
+                            self._bump_reputation(w.get("peer_id"), -1, "failover_worker_down")
                 if winner is None and not pending and nxt < len(cands):
                     launch()          # فشل سريع: التالي فوراً دون انتظار المهلة
         finally:
@@ -582,7 +603,7 @@ class NodeHealthLayer:
             "elapsed_ms": round((time.time() - t0) * 1000, 2), "dispatch": disp, "journal": journal,
         }
         self._log_task(entry)
-        self.node.update_reputation(w.get("peer_id") or "unknown", delta=1, reason="failover_success")
+        self._bump_reputation(w.get("peer_id"), 1, "failover_success")
         return entry
 
     def resume_pending_tasks(self) -> List[Dict[str, Any]]:
