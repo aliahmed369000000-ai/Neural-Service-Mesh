@@ -102,3 +102,25 @@ def test_threshold_zero_disables(monkeypatch):
     o = _orch(FakeNode(dead={"h1"}), monkeypatch, threshold="0")
     _hit(o, "w1", 6)
     assert not o.breaker_status() and "w1" in _ids(o)
+
+
+def test_peer_key_not_exchanged_is_client_side_and_never_trips_breaker(monkeypatch):
+    """خطأ إعداد في العميل (المفتاح لم يُتبادل) لا يُنسب للعامل: لا قاطع ولا إعادة ولا سمعة."""
+    from ai.mesh_job_orchestrator import NON_RETRYABLE_ERRORS
+    assert "peer_key_not_exchanged" in NON_RETRYABLE_ERRORS
+    node = FakeNode()
+    calls = []
+
+    async def no_key(host, port, kind, data, timeout=12.0):
+        calls.append(host)
+        return {"ok": False, "mode": "rpc", "acked": False, "result": None, "error": "peer_key_not_exchanged"}
+    node.request_from_peer = no_key
+    o = _orch(node, monkeypatch)
+    _hit(o, "w1", 6)
+    _hit(o, "w2", 6)
+    assert not o.breaker_status()
+    assert set(_ids(o)) == {"w1", "w2", "w3"}
+    r = asyncio.run(o.submit_job("k", {}, n_workers=2, retry_failed=3, timeout_per_task=1.0,
+                                 worker_list=[{"peer_id": "w1", "host": "h1", "port": 1},
+                                              {"peer_id": "w2", "host": "h2", "port": 2}]))
+    assert r["ok"] is False and r.get("retries_done", 0) == 0
