@@ -63,8 +63,9 @@ jobs:
           python-version: "3.12"
       - name: اعتماديات البوابة
         run: |
-          pip install -q cryptography aiohttp
-          # cryptography مطلوب للتوقيع؛ aiohttp لانضمام حي
+          pip install -q cryptography aiohttp numpy requests
+          # cryptography مطلوب للتوقيع؛ aiohttp لانضمام حي؛ numpy وrequests يستوردهما ai/__init__ وai/alert_manager
+          # (بدونهما تفشل كل اختبارات البوابة عند الاستيراد قبل أي فحص فعلي)
       - name: بوابة الإصدار
         run: python3 scripts/release_gate.py
       - name: رفع تقرير البوابة
