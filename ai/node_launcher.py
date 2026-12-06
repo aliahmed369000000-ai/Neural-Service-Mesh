@@ -22,6 +22,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 from ai.living_mesh import LivingMeshNode
 from ai.node_health_layer import NodeHealthLayer
 from ai.mesh_network_config import public_url
+from ai.wallet_api import handle_wallet
 
 # إعداد السجلات
 logging.basicConfig(
@@ -1459,6 +1460,7 @@ async def main():
         web.post("/v2/first-task", handle_first_verified_task),
         web.post("/v2/dispatch-task", handle_dispatch_task),
         web.post("/v2/control/task", handle_control_task),
+        web.post("/v2/wallet/{action}", handle_wallet),   # معطّلة افتراضياً (NSM_WALLET_ENABLED=1) + توكن + تحويل محلي فقط
         web.get("/dashboard", handle_dashboard),
         web.get("/pricing", handle_pricing),
         web.get("/v2/product", handle_product_catalog),
