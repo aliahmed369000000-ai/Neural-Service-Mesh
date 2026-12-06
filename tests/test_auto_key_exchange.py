@@ -78,3 +78,28 @@ def test_unreachable_peer_still_reports_key_not_exchanged_without_hanging():
         assert await a.send_to_peer(HOST, 8999, "sovereign_gossip", {}) is False
     with tempfile.TemporaryDirectory() as tmp:
         asyncio.run(main(tmp))
+
+
+def test_worker_learns_client_key_even_when_client_already_knew_worker_key():
+    """الحالة الحيّة: العميل يعرف مفتاح العامل (غوسيب) لكن العامل لا يعرف العميل فيُسقط الرسالة بصمت.
+    بعد الإصلاح تُجرى مصافحة تعارف ثنائية فتنجح مهمة RPC حقيقية وتصل نتيجتها."""
+    async def main(tmp):
+        a, b = _pair(tmp)
+        b.node_info = {**(getattr(b, "node_info", {}) or {}), "capabilities": ["CPU"]}
+        runner = await _serve(b, 8952)
+        try:
+            # محاكاة غوسيب: العميل يعرف المفتاح والعنوان، والعامل لا يعرف العميل
+            (a.keys_dir / f"{b.node_id}.pub").write_text(b._pub_pem())
+            with a._state_txn():
+                st = a._load_state()
+                st.setdefault("nodes", {})[b.node_id] = {"id": b.node_id, "host": HOST, "port": 8952}
+                a._save_state(st)
+            assert not (b.keys_dir / f"{a.node_id}.pub").exists()
+            r = await a.request_from_peer(HOST, 8952, "map_reduce_map",
+                                          {"chunk_id": "c1", "op": "wordcount", "lines": ["a b a"]}, timeout=8.0)
+            assert r["ok"] is True, {k: r[k] for k in ("error","acked")}
+            assert (b.keys_dir / f"{a.node_id}.pub").exists()
+        finally:
+            await runner.cleanup()
+    with tempfile.TemporaryDirectory() as tmp:
+        asyncio.run(main(tmp))

@@ -2096,37 +2096,42 @@ class LivingMeshNode:
         return sum(result is True for result in results)
 
     async def ensure_peer_key(self, host: str, port: int) -> Optional[tuple]:
-        """يضمن معرفة المفتاح العام لقرين على host:port قبل مراسلته مشفّراً.
+        """يضمن التعارف الثنائي مع قرين على host:port قبل مراسلته مشفّراً.
 
-        الرصد الحيّ: العميل الذي لم يتبادل المفتاح مع العامل كان يفشل فوراً بـ peer_key_not_exchanged.
-        الآن تُجرى مصافحة اكتشاف واحدة (peer_discovery_request مسموحة بلا مفتاح، ونفس نموذج الثقة
-        المستعمل في join_network) فيُحفظ مفتاح القرين، ثم يُعاد البحث. يُرجع (peer_id, pem) أو None.
-        تُسلسَل المحاولات لكل نقطة نهاية وتُخزَّن نتيجة الفشل مؤقتاً (NSM_KEY_EXCHANGE_COOLDOWN_SEC)
-        حتى لا تُغرق عقدة ميتة بمحاولات متكررة."""
-        known = self._public_key_for_endpoint(host, port)
-        if known is not None:
-            return known
+        الرصد الحيّ: (1) العميل الذي لم يتبادل المفتاح مع العامل كان يفشل بـ peer_key_not_exchanged.
+        (2) حتى لو عرف العميل مفتاح العامل (مثلاً عبر غوسيب البذرة)، يُسقط العامل بصمت أي رسالة غير
+        اكتشاف من مرسل لا يعرف مفتاحه، فيرى العميل timeout. لذا تُجرى مصافحة اكتشاف واحدة لكل نقطة
+        نهاية في عمر هذه العملية (peer_discovery_request مسموحة بلا مفتاح، ونفس نموذج الثقة في
+        join_network) فيتعلّم كل طرف مفتاح الآخر. يُرجع (peer_id, pem) أو None.
+        المحاولات تُسلسَل لكل نقطة نهاية، ويُخزَّن الفشل مؤقتاً (NSM_KEY_EXCHANGE_COOLDOWN_SEC) حتى لا
+        تُغرق عقدة ميتة بالمحاولات؛ وإن فشلت المصافحة وكان المفتاح معروفاً سابقاً يُرجَع كما هو."""
         key = (str(host), int(port))
+        introduced = self.__dict__.setdefault("_key_exchange_done", set())
+        known = self._public_key_for_endpoint(host, port)
+        if known is not None and key in introduced:
+            return known
         fails = self.__dict__.setdefault("_key_exchange_fail_ts", {})
         locks = self.__dict__.setdefault("_key_exchange_locks", {})
         cooldown = max(0.0, float(os.getenv("NSM_KEY_EXCHANGE_COOLDOWN_SEC", "10")))
         lock = locks.setdefault(key, asyncio.Lock())
         async with lock:
             known = self._public_key_for_endpoint(host, port)
-            if known is not None:
+            if known is not None and key in introduced:
                 return known
             last = fails.get(key)
             if last is not None and time.time() - last < cooldown:
-                return None
+                return known
+            ok = False
             try:
-                await self.request_peers(host, int(port), retries=1)
+                ok = bool(await self.request_peers(host, int(port), retries=1))
             except Exception as e:
                 logger.debug("ensure_peer_key handshake with %s:%s failed: %s", host, port, e)
             known = self._public_key_for_endpoint(host, port)
-            if known is None:
-                fails[key] = time.time()
-            else:
+            if ok and known is not None:
+                introduced.add(key)
                 fails.pop(key, None)
+            else:
+                fails[key] = time.time()
             return known
 
     async def send_to_peer(self, host: str, port: int, kind: str, data: Dict[str, Any], hops: int = 0) -> bool:
@@ -2135,8 +2140,8 @@ class LivingMeshNode:
         """
         url = self._peer_ws_url(host, port)
         peer = self._public_key_for_endpoint(host, port)
-        if kind not in {"peer_discovery_request", "peer_discovery_response", "ping_request", "ping_response"} and peer is None:
-            peer = await self.ensure_peer_key(host, port)
+        if kind not in {"peer_discovery_request", "peer_discovery_response", "ping_request", "ping_response"}:
+            peer = await self.ensure_peer_key(host, port) or peer
             if peer is None:
                 logger.error("❌ Cannot send encrypted message: peer key not exchanged for %s:%s", host, port)
                 return False
@@ -2174,8 +2179,8 @@ class LivingMeshNode:
 
         url = self._peer_ws_url(host, port)
         peer = self._public_key_for_endpoint(host, port)
-        if kind not in {"peer_discovery_request", "peer_discovery_response", "ping_request", "ping_response"} and peer is None:
-            peer = await self.ensure_peer_key(host, port)
+        if kind not in {"peer_discovery_request", "peer_discovery_response", "ping_request", "ping_response"}:
+            peer = await self.ensure_peer_key(host, port) or peer
             if peer is None:
                 return {"ok": False, "mode": "rpc", "task_id": task_id, "host": host, "port": port, "acked": False, "result": None, "error": "peer_key_not_exchanged"}
         msg = self._build_signed_payload(kind, data, hops=hops, recipient_id=peer[0] if peer else None, recipient_public_key=peer[1] if peer else None)
