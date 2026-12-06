@@ -94,7 +94,8 @@ jobs:
             tests/test_open_weights_notebook.py \
             tests/test_hedged_failover.py \
             tests/test_identity_select_failover.py \
-            tests/test_failover_reputation_resilience.py
+            tests/test_failover_reputation_resilience.py \
+            tests/test_auto_key_exchange.py
 
   wallet:
     # المحفظة تتعامل مع أموال حقيقية. اختباراتها تعتمد على eth-tester وvyper (غير مثبّتتين في أي مهمة أخرى)

@@ -2005,6 +2005,32 @@ class LivingMeshNode:
         sig = self.sign_message(json.dumps(payload, sort_keys=True))
         return json.dumps({"payload": payload, "signature": sig})
 
+    def _bind_responder_endpoint(self, resp_json: Any, host: str, port: int) -> None:
+        """يربط عنوان host:port الذي اتصلنا به فعلياً بمعرّف المستجيب بعد تحقق المصافحة.
+
+        رد الاكتشاف لا يُدرج المستجيب نفسه في قائمة أقرانه، فكان سجلّه عندنا بلا host/port ولا يُعثر على
+        مفتاحه بالعنوان (_public_key_for_endpoint). نملأ الحقول الناقصة فقط (لا نستبدل host/port موجودَين)،
+        ولا نربط إلا إن كان مفتاح المستجيب محفوظاً فعلاً (أي مرّ بالتحقق)."""
+        try:
+            payload = (resp_json or {}).get("payload") or {}
+            rid = payload.get("from")
+            if (payload.get("kind") != "peer_discovery_response" or not isinstance(rid, str)
+                    or rid == self.node_id or not _PEER_ID_RE.match(rid) or ".." in rid
+                    or not self._peer_key_path(rid).exists()):
+                return
+            with self._state_txn():
+                state = self._load_state()
+                rec = state.setdefault("nodes", {}).setdefault(rid, {"id": rid})
+                changed = False
+                if not rec.get("host"):
+                    rec["host"] = str(host); changed = True
+                if not rec.get("port"):
+                    rec["port"] = int(port); changed = True
+                if changed:
+                    self._save_state(state)
+        except Exception as e:
+            logger.debug("bind responder endpoint failed: %s", e)
+
     async def request_peers(
         self,
         seed_host: str,
@@ -2034,7 +2060,9 @@ class LivingMeshNode:
                         await ws.send_str(msg)
                         resp = await asyncio.wait_for(ws.receive(), timeout=10)
                         if aiohttp is not None and resp.type == aiohttp.WSMsgType.TEXT:
-                            await self._handle_aiohttp_ws_msg(ws, json.loads(resp.data))
+                            resp_json = json.loads(resp.data)
+                            await self._handle_aiohttp_ws_msg(ws, resp_json)
+                            self._bind_responder_endpoint(resp_json, seed_host, seed_port)
                             logger.info(
                                 f"🔎 Node {self.node_id} discovered peers via {seed_host}:{seed_port} "
                                 f"(attempt {attempt}/{retries})"
@@ -2067,6 +2095,40 @@ class LivingMeshNode:
         )
         return sum(result is True for result in results)
 
+    async def ensure_peer_key(self, host: str, port: int) -> Optional[tuple]:
+        """يضمن معرفة المفتاح العام لقرين على host:port قبل مراسلته مشفّراً.
+
+        الرصد الحيّ: العميل الذي لم يتبادل المفتاح مع العامل كان يفشل فوراً بـ peer_key_not_exchanged.
+        الآن تُجرى مصافحة اكتشاف واحدة (peer_discovery_request مسموحة بلا مفتاح، ونفس نموذج الثقة
+        المستعمل في join_network) فيُحفظ مفتاح القرين، ثم يُعاد البحث. يُرجع (peer_id, pem) أو None.
+        تُسلسَل المحاولات لكل نقطة نهاية وتُخزَّن نتيجة الفشل مؤقتاً (NSM_KEY_EXCHANGE_COOLDOWN_SEC)
+        حتى لا تُغرق عقدة ميتة بمحاولات متكررة."""
+        known = self._public_key_for_endpoint(host, port)
+        if known is not None:
+            return known
+        key = (str(host), int(port))
+        fails = self.__dict__.setdefault("_key_exchange_fail_ts", {})
+        locks = self.__dict__.setdefault("_key_exchange_locks", {})
+        cooldown = max(0.0, float(os.getenv("NSM_KEY_EXCHANGE_COOLDOWN_SEC", "10")))
+        lock = locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            known = self._public_key_for_endpoint(host, port)
+            if known is not None:
+                return known
+            last = fails.get(key)
+            if last is not None and time.time() - last < cooldown:
+                return None
+            try:
+                await self.request_peers(host, int(port), retries=1)
+            except Exception as e:
+                logger.debug("ensure_peer_key handshake with %s:%s failed: %s", host, port, e)
+            known = self._public_key_for_endpoint(host, port)
+            if known is None:
+                fails[key] = time.time()
+            else:
+                fails.pop(key, None)
+            return known
+
     async def send_to_peer(self, host: str, port: int, kind: str, data: Dict[str, Any], hops: int = 0) -> bool:
         """يتصل فعلياً بعقدة هدف عبر WebSocket ويرسل لها رسالة موقّعة (Gossip).
         يُرجع True عند نجاح الإرسال، False عند الفشل (لا يُعتبر الفشل نجاحاً صامتاً).
@@ -2074,8 +2136,10 @@ class LivingMeshNode:
         url = self._peer_ws_url(host, port)
         peer = self._public_key_for_endpoint(host, port)
         if kind not in {"peer_discovery_request", "peer_discovery_response", "ping_request", "ping_response"} and peer is None:
-            logger.error("❌ Cannot send encrypted message: peer key not exchanged for %s:%s", host, port)
-            return False
+            peer = await self.ensure_peer_key(host, port)
+            if peer is None:
+                logger.error("❌ Cannot send encrypted message: peer key not exchanged for %s:%s", host, port)
+                return False
         msg = self._build_signed_payload(kind, data, hops=hops, recipient_id=peer[0] if peer else None, recipient_public_key=peer[1] if peer else None)
         try:
             async with aiohttp.ClientSession() as session:
@@ -2111,7 +2175,9 @@ class LivingMeshNode:
         url = self._peer_ws_url(host, port)
         peer = self._public_key_for_endpoint(host, port)
         if kind not in {"peer_discovery_request", "peer_discovery_response", "ping_request", "ping_response"} and peer is None:
-            return {"ok": False, "mode": "rpc", "task_id": task_id, "host": host, "port": port, "acked": False, "result": None, "error": "peer_key_not_exchanged"}
+            peer = await self.ensure_peer_key(host, port)
+            if peer is None:
+                return {"ok": False, "mode": "rpc", "task_id": task_id, "host": host, "port": port, "acked": False, "result": None, "error": "peer_key_not_exchanged"}
         msg = self._build_signed_payload(kind, data, hops=hops, recipient_id=peer[0] if peer else None, recipient_public_key=peer[1] if peer else None)
         out: Dict[str, Any] = {
             "ok": False,
