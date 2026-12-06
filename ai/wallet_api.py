@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-ai/wallet_api.py — واجهة المحفظة على العقدة: POST /v2/wallet/{networks|address|balance|transfer}
+ai/wallet_api.py — واجهة المحفظة على العقدة: POST /v2/wallet/{networks|address|balance|receive|receive_balance|transfer}
 =======================================================================================
 معطّلة افتراضياً (NSM_WALLET_ENABLED=1 لتفعيلها) وكل طلب يتطلب X-NSM-Control-Token (NSM_CONTROL_TOKEN).
 التحويل (transfer) إضافةً لذلك:
@@ -24,7 +24,7 @@ from ai import crypto_wallet as cw
 
 logger = logging.getLogger("WalletAPI")
 
-ACTIONS = ("networks", "address", "balance", "transfer")
+ACTIONS = ("networks", "address", "balance", "receive", "receive_balance", "transfer")
 PROXY_HEADERS = ("CF-Connecting-IP", "CF-Ray", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto",
                  "Forwarded", "X-Real-IP", "True-Client-IP")
 LOOPBACK = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
@@ -75,6 +75,10 @@ async def handle_wallet(request: web.Request) -> web.Response:
                     "address": await asyncio.to_thread(get_wallet().address, str(body.get("network", "")))}
         elif action == "balance":
             data = await asyncio.to_thread(get_wallet().balance, str(body.get("network", "")), body.get("token") or None)
+        elif action == "receive":          # عنوان استلام العقدة (عام): قراءة فقط، بلا مفتاح ولا إنفاق
+            data = await asyncio.to_thread(get_wallet().receive_address, str(body.get("network", "")))
+        elif action == "receive_balance":
+            data = await asyncio.to_thread(get_wallet().receive_balance, str(body.get("network", "")), body.get("token") or None)
         else:
             if not _is_local(request):
                 return _err(403, "wallet_transfer_local_only")

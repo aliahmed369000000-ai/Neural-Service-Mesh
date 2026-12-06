@@ -45,6 +45,13 @@ ZERO_ADDR = "0x" + "0" * 40
 _HEX_KEY = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 _LOCK = threading.Lock()
 
+# عنوان استلام العقدة (عام، للاستلام فقط): لا يمنح المحفظة صلاحية إنفاق منه ولا يدخل في قائمة السماح
+# NSM_WALLET_ALLOWLIST ولا يغيّر أي حاجز إرسال. يُتجاوز لكل شبكة بـNSM_RECEIVE_ADDRESS_<NET>
+# (مثل NSM_RECEIVE_ADDRESS_BITCOIN)؛ قيمة تجاوز غير صالحة تُرفض ولا يُرجَع بصمت إلى الافتراضي.
+DEFAULT_RECEIVE_ADDRESSES: Dict[str, str] = {
+    "bitcoin": "bc1q07a4jkdkx3k0af2z58htv3tml6cvh4c5cjtc8x",
+}
+
 
 class WalletError(Exception):
     """خطأ متوقع بمعنى واضح للمستخدم (لا تحوي رسالته أسراراً أبداً)."""
@@ -533,6 +540,38 @@ class Wallet:
     def address(self, net_id: str) -> str:
         return self.adapter(net_id).derive(self._sec())[0]
 
+    def receive_address(self, net_id: str) -> Dict[str, Any]:
+        """عنوان استلام العقدة على هذه الشبكة، دون أي مفتاح (يعمل على عقدة استلام فقط).
+
+        الأولوية: NSM_RECEIVE_ADDRESS_<NET> ← الافتراضي في DEFAULT_RECEIVE_ADDRESSES ← عنوان المحفظة
+        المشتق (يحتاج سرّاً). العنوان المضبوط يُتحقق (checksum/شبكة) ويفشل مغلقاً إن كان تالفاً أو من
+        شبكة أخرى. spendable_by_wallet: هل يطابق عنوان المحفظة المشتق (True/False)، أو None إن لم يتوفر
+        سر للمقارنة؛ False يعني أن المحفظة تستلم فقط ولا تستطيع الإنفاق منه.
+        """
+        net = self._net(net_id)
+        ad = self.adapter(net_id)
+        env_name = f"NSM_RECEIVE_ADDRESS_{net.id.upper().replace('-', '_')}"
+        configured = os.getenv(env_name, "").strip()
+        raw, source = (configured, "env") if configured else (DEFAULT_RECEIVE_ADDRESSES.get(net_id, ""), "default")
+        if not raw:
+            return {"network": net_id, "address": self.address(net_id), "source": "derived",
+                    "spendable_by_wallet": True}
+        try:
+            addr = ad.validate_address(raw)
+        except WalletError:
+            raise WalletError(f"invalid_receive_address ({env_name if configured else 'DEFAULT_RECEIVE_ADDRESSES'})")
+        try:
+            spendable: Optional[bool] = self.address(net_id) == addr
+        except Exception:                                  # لا سر مضبوط: استلام فقط، لا مقارنة
+            spendable = None
+        return {"network": net_id, "address": addr, "source": source, "spendable_by_wallet": spendable}
+
+    def receive_balance(self, net_id: str, token: Optional[str] = None) -> Dict[str, Any]:
+        """رصيد عنوان الاستلام (قراءة فقط، بلا مفتاح)."""
+        info = self.receive_address(net_id)
+        out = self.adapter(net_id).balance(info["address"], token)
+        return {**info, **{k: v for k, v in out.items() if k != "raw"}}
+
     def balance(self, net_id: str, token: Optional[str] = None) -> Dict[str, Any]:
         out = self.adapter(net_id).balance(self.address(net_id), token)
         return {"network": net_id, "address": self.address(net_id), **{k: v for k, v in out.items() if k != "raw"}}
@@ -615,10 +654,10 @@ def _cli(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("networks")
     n = sub.add_parser("new", help="ينشئ عبارة استرداد 24 كلمة في ملف بصلاحية 600 ولا يطبعها")
     n.add_argument("--out", required=True)
-    for name in ("address", "balance"):
+    for name in ("address", "balance", "receive", "receive-balance"):
         s = sub.add_parser(name)
         s.add_argument("network")
-        if name == "balance":
+        if name in ("balance", "receive-balance"):
             s.add_argument("--token", default=None)
     t = sub.add_parser("send", help="dry-run افتراضياً؛ --broadcast للبث الفعلي")
     t.add_argument("network"), t.add_argument("to"), t.add_argument("amount")
@@ -643,6 +682,10 @@ def _cli(argv: Optional[List[str]] = None) -> int:
                 out = {"network": a.network, "address": w.address(a.network)}
             elif a.cmd == "balance":
                 out = w.balance(a.network, a.token)
+            elif a.cmd == "receive":
+                out = w.receive_address(a.network)
+            elif a.cmd == "receive-balance":
+                out = w.receive_balance(a.network, a.token)
             else:
                 out = w.transfer(a.network, a.to, a.amount, a.token, dry_run=not a.broadcast,
                                  confirm=a.confirm, wait=a.wait)

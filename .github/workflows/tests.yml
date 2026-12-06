@@ -115,7 +115,8 @@ jobs:
           python3 -m pytest -q --tb=line -rs \
             tests/test_wallet_safety.py \
             tests/test_crypto_wallet.py \
-            tests/test_wallet_api.py | tee wallet_tests.log
+            tests/test_wallet_api.py \
+            tests/test_wallet_receive.py | tee wallet_tests.log
           if grep -q "SKIPPED" wallet_tests.log; then
             echo "::error::تُخطّيت اختبارات المحفظة (تبعية ناقصة) — لا نقبل نجاحاً بلا تشغيل"
             exit 1
