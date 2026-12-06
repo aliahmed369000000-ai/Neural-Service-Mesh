@@ -361,7 +361,7 @@ def test_cli_no_auth_flag_is_explicit(monkeypatch, capsys):
     assert "--no-auth" in capsys.readouterr().err
     seen = {}
     monkeypatch.setattr(gw.web, "run_app", lambda app, **kw: seen.update(app=app, **kw))
-    monkeypatch.setattr(gw, "TransformersBackend", lambda model: FakeBackend())
+    monkeypatch.setattr(gw, "TransformersBackend", lambda model, **kw: FakeBackend())
     assert gw.main(["--no-auth", "--port", "0"]) == 0 and "app" in seen
     assert "بلا مصادقة" in capsys.readouterr().err
 
@@ -481,12 +481,54 @@ def test_health_reports_thinking_policy():
 
 
 def test_choose_model_chain_by_gpu_memory():
+    big = "Qwen/Qwen3.8-27B"
     assert choose_model(None) == [DEFAULT_MODEL]                               # بلا GPU: لا نموذج تفكير بطيء
     assert choose_model(4.0) == [DEFAULT_MODEL]
-    assert choose_model(6.0) == ["Qwen/Qwen3.5-2B", DEFAULT_MODEL]
-    assert choose_model(14.7) == ["Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-2B", DEFAULT_MODEL]   # T4
-    assert choose_model(22.5)[0] == "Qwen/Qwen3.5-4B"                          # L4: 9B بـfp16 لا يترك هامشاً للـKV
-    assert choose_model(40.0) == ["Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-2B", DEFAULT_MODEL]
+    assert choose_model(5.5) == ["Qwen/Qwen3.5-2B", DEFAULT_MODEL]
+    assert choose_model(14.7) == ["Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-2B", DEFAULT_MODEL]  # T4: 9B بـ4-bit
+    assert choose_model(22.5)[0] == big                                         # L4: 27B بـ4-bit
+    assert choose_model(40.0)[:2] == [big, "Qwen/Qwen3.5-9B"] and choose_model(40.0)[-1] == DEFAULT_MODEL
+
+
+def test_resolve_quant_auto_by_fit():
+    from ai.open_weights_gateway import resolve_quant
+    big, nine, four = "Qwen/Qwen3.8-27B", "Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-4B"
+    assert resolve_quant(big, "auto", 22.5) == "4bit" and resolve_quant(big, "auto", 40.0) == "4bit"
+    assert resolve_quant(big, "auto", 80.0) == "none"          # bf16 كامل يتسع
+    assert resolve_quant(nine, "auto", 14.7) == "4bit"         # T4
+    assert resolve_quant(nine, "auto", 24.0) == "none"
+    assert resolve_quant(four, "auto", 14.7) == "none"
+    assert resolve_quant(DEFAULT_MODEL, "auto", 14.7) == "none"  # نموذج غير معروف الحجم: بلا تكميم
+    assert resolve_quant(big, "auto", None) == "none"            # CPU: bitsandbytes يحتاج CUDA
+    assert resolve_quant(four, "4bit", 14.7) == "4bit" and resolve_quant(big, "none", 24.0) == "none"
+    with pytest.raises(ValueError):
+        resolve_quant(big, "8bit", 24.0)
+
+
+def test_anonymous_has_no_rate_limit_by_default():
+    async def sc(c):
+        return [(await c.post("/v1/chat/completions", json=BODY, headers={"CF-Connecting-IP": "1.1.1.1"})).status
+                for _ in range(150)]
+    assert set(_run_anon(FakeBackend(), sc)) == {200}           # لا 429 رغم 150 طلباً من عميل واحد
+
+
+def test_health_reports_quant_and_cli_default_has_no_limit(monkeypatch, capsys):
+    import ai.open_weights_gateway as gw
+    b = FakeBackend()
+    b.quant = "4bit"
+
+    async def sc(c):
+        return (await (await c.get("/health")).json())["quant"]
+    assert _run(b, sc) == "4bit"
+    seen = {}
+    monkeypatch.setattr(gw.web, "run_app", lambda app, **kw: seen.update(app=app))
+    monkeypatch.setattr(gw, "TransformersBackend", lambda model, **kw: seen.update(quant=kw.get("quant")) or FakeBackend())
+    monkeypatch.delenv("NSM_LOCAL_QUANT", raising=False)
+    assert gw.main(["--no-auth", "--port", "0"]) == 0
+    err = capsys.readouterr().err
+    assert "بلا حد طلبات" in err and seen["quant"] == "auto"
+    assert gw.main(["--no-auth", "--port", "0", "--anon-rate-per-min", "15", "--quant", "4bit"]) == 0
+    assert "حد 15 طلب/دقيقة" in capsys.readouterr().err and seen["quant"] == "4bit"
 
 
 class _Tok:

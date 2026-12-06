@@ -55,20 +55,41 @@ THINKING_BUDGET_ENV = "NSM_GATEWAY_THINKING_BUDGET"
 # 768 ≈ ما يتسع لثلاث عقد مصوّتة تباعاً على نموذج واحد ضمن سقف timeout_s=180 في reasoning_benchmark.
 DEFAULT_THINKING_BUDGET = 768
 
-# (أدنى ذاكرة GPU بالجيجابايت، النموذج): الأكبر الذي يتسع بـfp16 مع هامش لـKV. تقديرات هندسية لا قياسات؛
-# T4 لا يدعم bf16 فتبقى fp16. الدفتر يجرّب السلسلة من الأعلى ويتراجع تلقائياً عند فشل التحميل.
+# (أدنى ذاكرة GPU بالجيجابايت، النموذج). النماذج الأكبر مما يتسع بـfp16/bf16 تُحمَّل بتكميم 4-bit (nf4) تلقائياً
+# (انظر resolve_quant): 27B ≈ 18GB بـ4-bit (L4/A10 فما فوق) وbf16 كامل ≥ 70GB؛ و9B ≈ 6GB بـ4-bit على T4.
+# تقديرات هندسية لا قياسات؛ الدفتر يجرّب السلسلة من الأعلى ويتراجع تلقائياً عند فشل التحميل أو فساد التوليد.
 MODEL_TIERS: Tuple[Tuple[float, str], ...] = (
-    (30.0, "Qwen/Qwen3.5-9B"),
-    (12.0, "Qwen/Qwen3.5-4B"),
+    (22.0, "Qwen/Qwen3.8-27B"),
+    (10.0, "Qwen/Qwen3.5-9B"),
+    (6.0, "Qwen/Qwen3.5-4B"),
     (5.0, "Qwen/Qwen3.5-2B"),
 )
+MODEL_PARAMS_B: Dict[str, float] = {"Qwen/Qwen3.8-27B": 27.0, "Qwen/Qwen3.5-9B": 9.0,
+                                    "Qwen/Qwen3.5-4B": 4.0, "Qwen/Qwen3.5-2B": 2.0}
+QUANT_ENV = "NSM_LOCAL_QUANT"
 
 
 def choose_model(gpu_gb: Optional[float]) -> List[str]:
-    """سلسلة نماذج من الأفضل الذي يتسع في ذاكرة GPU إلى النموذج الصغير الآمن (للتراجع التلقائي).
+    """سلسلة نماذج من الأفضل الذي يتسع في ذاكرة GPU (مع التكميم) إلى النموذج الصغير الآمن (للتراجع التلقائي).
     بلا GPU: النموذج الصغير فقط، فنماذج التفكير على CPU أبطأ من أن تُفيد."""
     chain = [m for gb, m in MODEL_TIERS if gpu_gb is not None and gpu_gb >= gb]
     return chain + [DEFAULT_MODEL]
+
+
+def resolve_quant(model_id: str, quant: str, gpu_gb: Optional[float]) -> str:
+    """'none' أو '4bit'. auto ⇒ 4bit إن لم تتسع أوزان fp16/bf16 (≈2.2GB لكل مليار معامل) في 85% من ذاكرة GPU.
+    بلا GPU يُرجَع none دائماً (bitsandbytes يحتاج CUDA)."""
+    q = (quant or "auto").strip().lower()
+    if q not in ("auto", "none", "4bit"):
+        raise ValueError(f"quant must be auto|none|4bit, got {quant!r}")
+    if not gpu_gb:
+        return "none"
+    if q != "auto":
+        return q
+    params = MODEL_PARAMS_B.get(model_id)
+    if params is None:
+        return "none"
+    return "4bit" if params * 2.2 > gpu_gb * 0.85 else "none"
 
 
 def detect_gpu_gb() -> Optional[float]:
@@ -156,8 +177,10 @@ def build_gen_kwargs(max_new_tokens: int, temperature: float, pad_token_id: Opti
 class TransformersBackend:
     """مولّد HuggingFace transformers. الاستيراد والتحميل كسولان كي تبقى الوحدة خفيفة."""
 
-    def __init__(self, model_id: str = DEFAULT_MODEL):
+    def __init__(self, model_id: str = DEFAULT_MODEL, quant: str = "auto"):
         self.model_id = model_id
+        self.quant_requested = quant
+        self.quant = "none"
         self.device = "unloaded"
         self.ready = False
         self._tok = None
@@ -175,18 +198,42 @@ class TransformersBackend:
 
         check_transformers_version(transformers.__version__)
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = torch.float16 if self.device == "cuda" else torch.float32
+        gpu_gb = detect_gpu_gb()
+        self.quant = resolve_quant(self.model_id, self.quant_requested, gpu_gb)
+        # Ampere+ (A100/L4) يدعم bf16 فعلاً؛ T4 لا فيبقى fp16
+        bf16 = self.device == "cuda" and torch.cuda.get_device_capability(0)[0] >= 8
+        dtype = (torch.bfloat16 if bf16 else torch.float16) if self.device == "cuda" else torch.float32
         tok = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=False)
         kwargs: Dict[str, Any] = {"torch_dtype": dtype, "low_cpu_mem_usage": True}
         if self.device == "cuda":
             kwargs["device_map"] = "auto"
-        model = AutoModelForCausalLM.from_pretrained(self.model_id, trust_remote_code=False, **kwargs)
+        if self.quant == "4bit":
+            from transformers import BitsAndBytesConfig   # يتطلب حزمة bitsandbytes
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=dtype)
+        model = self._from_pretrained(kwargs)
         if self.device == "cpu":
             model = model.to("cpu")
         model.eval()
         self._tok, self._model = tok, model
         self._supports_thinking = template_supports_thinking(tok)
         self.ready = True
+
+    def _from_pretrained(self, kwargs: Dict[str, Any]) -> Any:
+        """AutoModelForCausalLM أولاً؛ وإن لم يعرف المعمارية (نماذج رؤية-لغة مثل Qwen3.5/3.8) يجرّب
+        AutoModelForImageTextToText — التوليد النصي يعمل بالطريقة نفسها."""
+        from transformers import AutoModelForCausalLM
+        try:
+            return AutoModelForCausalLM.from_pretrained(self.model_id, trust_remote_code=False, **kwargs)
+        except (ValueError, KeyError) as exc:
+            try:
+                from transformers import AutoModelForImageTextToText
+            except ImportError:
+                raise exc
+            logger.warning("AutoModelForCausalLM لم يعرف %s (%s) — أجرّب ImageTextToText",
+                           self.model_id, type(exc).__name__)
+            return AutoModelForImageTextToText.from_pretrained(self.model_id, trust_remote_code=False, **kwargs)
 
     def generate(self, messages: List[Dict[str, str]], max_new_tokens: int,
                  temperature: float, thinking: Optional[bool] = None) -> Tuple[str, int, int]:
@@ -209,17 +256,17 @@ def _err(status: int, code: str, **headers: str) -> web.Response:
                              status=status, headers=headers or None)
 
 
-def build_app(backend: Any, token: str, *, max_queue: int = 8,
+def build_app(backend: Any, token: str, *, max_queue: int = 32,
               max_total_chars: int = MAX_TOTAL_CHARS,
               max_new_tokens_cap: int = MAX_NEW_TOKENS_CAP,
               autoload: bool = False, allow_anonymous: bool = False,
-              anon_rate_per_min: int = 30, anon_global_per_min: int = 120,
+              anon_rate_per_min: int = 0, anon_global_per_min: int = 0,
               default_thinking: bool = False,
               thinking_budget: int = DEFAULT_THINKING_BUDGET) -> web.Application:
     """يبني تطبيق aiohttp حول أي backend له: model_id, device, ready, generate(messages, n, temp).
 
-    بلا توكن لا يعمل إلا بـallow_anonymous=True صراحةً؛ عندها تُطبَّق حدود طلبات لكل عميل
-    ولكل البوابة (anon_rate_per_min / anon_global_per_min) لأن لا شيء آخر يمنع الإساءة.
+    بلا توكن لا يعمل إلا بـallow_anonymous=True صراحةً. حدود المعدل (anon_rate_per_min لكل عميل /
+    anon_global_per_min للكل) اختيارية: 0 = بلا حد (الافتراضي)؛ أما max_queue فحماية تزامن لا حد معدل.
     """
     anonymous = not token or not str(token).strip()
     if anonymous and not allow_anonymous:
@@ -245,8 +292,8 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
 
     def _rate_limited(request: web.Request) -> Optional[int]:
         """ثوانٍ للانتظار إن تجاوز العميل (أو البوابة كلها) الحد في آخر 60ث، وإلا None."""
-        if not anonymous:
-            return None
+        if not anonymous or (anon_rate_per_min <= 0 and anon_global_per_min <= 0):
+            return None            # الافتراضي: بلا حد طلبات (يُفعَّل صراحةً بقيمة > 0)
         now = time.monotonic()
         while global_hits and now - global_hits[0] > 60:
             global_hits.popleft()
@@ -256,9 +303,9 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
         q = hits.setdefault(_client_id(request), collections.deque())
         while q and now - q[0] > 60:
             q.popleft()
-        if len(q) >= anon_rate_per_min:
+        if anon_rate_per_min > 0 and len(q) >= anon_rate_per_min:
             return max(1, int(60 - (now - q[0])) + 1)
-        if len(global_hits) >= anon_global_per_min:
+        if anon_global_per_min > 0 and len(global_hits) >= anon_global_per_min:
             return max(1, int(60 - (now - global_hits[0])) + 1)
         q.append(now)
         global_hits.append(now)
@@ -269,6 +316,7 @@ def build_app(backend: Any, token: str, *, max_queue: int = 8,
             "ok": True, "model": backend.model_id, "device": getattr(backend, "device", "unknown"),
             "ready": bool(backend.ready), "load_error": state["load_error"],
             "queue": state["inflight"], "auth": "anonymous" if anonymous else "bearer_required",
+            "quant": getattr(backend, "quant", None),
             "thinking": {"supports": bool(getattr(backend, "supports_thinking", False)),
                          "default": bool(default_thinking), "budget": int(thinking_budget)},
         })
@@ -387,11 +435,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="معرّف النموذج، أو auto لاختيار الأكبر الذي يتسع في ذاكرة GPU (choose_model)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7799)
-    ap.add_argument("--max-queue", type=int, default=8)
+    ap.add_argument("--max-queue", type=int, default=32,
+                    help="أقصى طلبات متزامنة (حماية تزامن لا حد معدل): الزائد يُرفض 429 بدل أن تنتهي مهلته")
     ap.add_argument("--no-auth", action="store_true",
                     default=os.getenv("NSM_GATEWAY_NO_AUTH", "").strip() == "1",
-                    help="تشغيل بلا توكن (صريح): أي من يعرف الرابط يستهلك النموذج — تُطبَّق حدود طلبات")
-    ap.add_argument("--anon-rate-per-min", type=int, default=30, help="حد طلبات العميل/دقيقة بلا توكن")
+                    help="تشغيل بلا توكن (صريح): أي من يعرف الرابط يستهلك النموذج")
+    ap.add_argument("--anon-rate-per-min", type=int, default=0,
+                    help="حد طلبات العميل/دقيقة بلا توكن؛ 0 = بلا حد (الافتراضي)")
+    ap.add_argument("--quant", choices=("auto", "none", "4bit"),
+                    default=os.getenv(QUANT_ENV, "auto").strip().lower() or "auto",
+                    help="auto = 4bit إن لم تتسع الأوزان بـfp16/bf16 في ذاكرة GPU (يتطلب bitsandbytes)")
     ap.add_argument("--thinking", choices=("on", "off"),
                     default=os.getenv("NSM_GATEWAY_THINKING", "off").strip().lower() or "off",
                     help="سياسة التفكير الافتراضية للنماذج التي يدعمها قالبها (الطلب يتجاوزها بـchat_template_kwargs)")
@@ -406,12 +459,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"❌ عيّن {TOKEN_ENV} (توكن Bearer) قبل التشغيل، أو مرّر --no-auth صراحةً لتشغيل بلا مصادقة.", file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    app = build_app(TransformersBackend(args.model), token, max_queue=args.max_queue, autoload=True,
+    app = build_app(TransformersBackend(args.model, quant=args.quant), token, max_queue=args.max_queue, autoload=True,
                     allow_anonymous=args.no_auth, anon_rate_per_min=args.anon_rate_per_min,
                     default_thinking=args.thinking == "on", thinking_budget=max(0, args.thinking_budget))
     if args.no_auth:
-        print("⚠️ وضع بلا مصادقة: أي عميل يصل للرابط يستهلك النموذج "
-              f"(حد {args.anon_rate_per_min} طلب/دقيقة لكل عميل).", file=sys.stderr, flush=True)
+        limit = f"حد {args.anon_rate_per_min} طلب/دقيقة لكل عميل" if args.anon_rate_per_min > 0 else "بلا حد طلبات"
+        print(f"⚠️ وضع بلا مصادقة: أي عميل يصل للرابط يستهلك النموذج ({limit}).", file=sys.stderr, flush=True)
     print(f"🚀 open-weights gateway: {args.model} on {args.host}:{args.port} "
           f"({'بلا توكن' if args.no_auth else 'token prefix ' + token[:4] + '…'})", flush=True)
     web.run_app(app, host=args.host, port=args.port, print=None)

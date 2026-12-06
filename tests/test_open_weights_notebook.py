@@ -72,7 +72,7 @@ def test_anonymous_exposure_verifies_without_spending_gpu():
     src = next(s for s in _code() if "EXPOSE_GATEWAY" in s and "trycloudflare" in s)
     anon = src.split("else:   # بلا توكن")[1].split("except requests")[0]
     assert "/v1/models" in anon and "chat/completions" not in anon   # لا توليد أثناء التحقق
-    assert "حد 30 طلب/دقيقة" in src                                    # تحذير صريح للمالك
+    assert "بلا حد طلبات" in src                                       # تحذير صريح للمالك
 
 
 def test_model_is_chosen_by_gpu_with_automatic_fallback():
@@ -100,4 +100,14 @@ def test_reasoning_timeout_stays_within_control_task_limit():
 
 def test_transformers_upgrade_requested_for_new_architectures():
     inst = next(s for s in _code() if "pip" in s and "transformers" in s)
-    assert '"-U", "transformers>=4.37"' in inst
+    assert '"-U", "transformers"' in inst        # أحدث إصدار: معماريات Qwen3.5/3.8 أحدث من 4.37
+
+
+def test_model_chain_validates_generation_and_installs_quant_deps():
+    pip = next(s for s in _code() if "pip" in s and "install" in s)
+    assert "bitsandbytes" in pip and '"transformers",' in pip       # تكميم 4-bit + أحدث transformers
+    gw = next(s for s in _code() if "def start_gateway" in s)
+    assert "def smoke_test" in gw and "len(set(text)) < 4" in gw      # يرفض التوليد الفارغ/المكرر
+    assert gw.count("أجرّب التالي في السلسلة") == 2                   # تراجع عند فشل التحميل وعند فساد التوليد
+    assert "2400 if '27B' in model_id" in gw                          # مهلة تحميل أطول للنموذج الكبير
+    assert 'NODE_ENV["NSM_LOCAL_MODEL"] = MODEL_ID' in gw             # العقد تعرف النموذج المعتمد فعلاً
