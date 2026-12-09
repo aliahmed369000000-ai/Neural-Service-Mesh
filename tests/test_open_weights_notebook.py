@@ -111,3 +111,18 @@ def test_model_chain_validates_generation_and_installs_quant_deps():
     assert gw.count("أجرّب التالي في السلسلة") == 2                   # تراجع عند فشل التحميل وعند فساد التوليد
     assert "2400 if '27B' in model_id" in gw                          # مهلة تحميل أطول للنموذج الكبير
     assert 'NODE_ENV["NSM_LOCAL_MODEL"] = MODEL_ID' in gw             # العقد تعرف النموذج المعتمد فعلاً
+
+
+def test_nodes_run_under_watchdog_and_stop_waits_for_exit():
+    launch = next(s for s in _code() if "def launch_mesh" in s)
+    assert "USE_WATCHDOG = True" in launch and "scripts/node_watchdog.py" in launch
+    assert '"--", *tun]' in launch                                   # --tunnel يمرَّر للمشغّل بعد --
+    assert "p.wait(timeout=45)" in launch and "p.kill()" in launch   # لا عقد يتيمة عند إعادة تشغيل الخلية
+    assert "ai.node_launcher" in launch                              # مسار بلا حارس يبقى متاحاً (USE_WATCHDOG=False)
+
+
+def test_receive_address_cell_is_read_only_and_off_by_default():
+    src = next(s for s in _code() if "SHOW_RECEIVE_ADDRESS" in s)
+    assert "SHOW_RECEIVE_ADDRESS = False" in src
+    assert '"receive", "bitcoin"' in src and "NSM_WALLET_MNEMONIC" not in src and "send" not in src.lower().replace("receive", "")
+    assert not __import__("re").search(r"mnemonic|key_file|--broadcast", src, __import__("re").I)
