@@ -85,7 +85,7 @@ def test_model_is_chosen_by_gpu_with_automatic_fallback():
 
 def test_thinking_is_explicit_and_budgeted_in_gateway_launch():
     gw = next(s for s in _code() if "def start_gateway" in s)
-    assert "THINKING = True" in gw and "THINKING_BUDGET = " in gw
+    assert "THINKING = False" in gw and "THINKING_BUDGET = " in gw   # قِيس: التفكير أنفق الميزانية دون جواب على T4
     assert '"--thinking", "on" if THINKING else "off"' in gw and '"--thinking-budget"' in gw
     assert "reasoning_content" in gw and 'finish_reason' in gw           # يتحقق أن التفكير يُفصل ويُبلَّغ عن انقطاعه
 
@@ -126,3 +126,11 @@ def test_receive_address_cell_is_read_only_and_off_by_default():
     assert "SHOW_RECEIVE_ADDRESS = False" in src
     assert '"receive", "bitcoin"' in src and "NSM_WALLET_MNEMONIC" not in src and "send" not in src.lower().replace("receive", "")
     assert not __import__("re").search(r"mnemonic|key_file|--broadcast", src, __import__("re").I)
+
+
+def test_smoke_test_requires_final_answer_and_speed_floor():
+    gw = next(s for s in _code() if "def start_gateway" in s)
+    assert "MIN_TOKENS_PER_SEC = 8" in gw and "model_id != MODEL_CHAIN[-1]" in gw   # الأخير في السلسلة معفى
+    assert '(m.get("content") or "").strip()' in gw and 'm.get("reasoning_content") or ""' not in gw.split("def smoke_test")[1].split("ready, h, reply")[0].replace('m.get("reasoning_content") else', "")
+    assert '"max_tokens": 8' in gw                    # تسخين قبل القياس
+    assert "smoke_test(MODEL_ID)" in gw and "حُمّل لكن لا يصلح" in gw
