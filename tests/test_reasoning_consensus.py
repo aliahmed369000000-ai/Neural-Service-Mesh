@@ -20,6 +20,12 @@ class ReasoningConsensusTests(unittest.TestCase):
         self.assertEqual(len(out["dissent"]), 1)
         self.assertIn("اختبار", out["consensus_decision"])
 
+    def test_markdown_bold_decision_is_clean(self):
+        for ans in ("**القرار:** إعادة تشغيل الخدمة.\n\nالأسباب: x",
+                    "**القرار**: إعادة تشغيل الخدمة.\nالأسباب: x",
+                    "القرار: **إعادة تشغيل الخدمة**.\nالأسباب: x"):
+            self.assertEqual(mt._reasoning_decision(ans), "إعادة تشغيل الخدمة.")
+
     def test_no_majority_means_no_consensus(self):
         out = mt.merge_reasoning_results([
             _r("القرار: ألف باء جيم"), _r("القرار: سين صاد عين"),

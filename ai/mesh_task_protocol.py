@@ -1272,8 +1272,9 @@ def execute_reasoning_request(task: Dict[str, Any], llm_factory=None) -> Dict[st
 def _reasoning_decision(answer: Any) -> str:
     """يستخرج سطر «القرار» من جواب العقدة؛ وإلا أول 200 حرف."""
     text = str(answer or "").strip()
-    m = re.search(r"القرار\s*[:：]\s*(.+?)(?:\n|(?<=[.。])\s|$)", text, re.S)
-    return (m.group(1) if m else text)[:200].strip()
+    # الماركداون: «**القرار:** نص» أو «**القرار**: نص» — نتجاوز النجوم/الشرطات السفلية حول النقطتين وحول النص
+    m = re.search(r"القرار[\s*_]*[:：][\s*_]*(.+?)(?:\n|(?<=[.。])\s|$)", text, re.S)
+    return re.sub(r"\*\*|__", "", (m.group(1) if m else text))[:200].strip()
 
 
 def _reasoning_tokens(text: str) -> set:
