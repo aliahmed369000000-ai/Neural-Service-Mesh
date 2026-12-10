@@ -113,6 +113,20 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(dst.height(), 2)
         self.assertEqual(dst.tip_hash(), b2.hash())
 
+    def test_pow_node_rebroadcasts_orphan_after_parent_connects(self):
+        src, clock = mk_chain()
+        b1, _ = mine_add(src, "n1", clock)
+        b2, _ = mine_add(src, "n1", clock)
+        relayed = []
+        relay = pc.PowNode("relay", src.params,
+                           broadcast=lambda data, sender: relayed.append(pc.Block.from_dict(data).hash()))
+        self.assertEqual(relay.receive_block(b2.to_dict(), "peer"), "orphan")
+        self.assertEqual(relayed, [])
+        self.assertEqual(relay.receive_block(b1.to_dict(), "peer"), "added")
+        self.assertEqual(relayed, [b1.hash(), b2.hash()])
+        self.assertEqual(relay.chain.tip_hash(), b2.hash())
+        self.assertEqual(relay.stats["accepted"], 2)
+
 
 class TestForksAndRetarget(unittest.TestCase):
     def test_reorg_to_chain_with_more_work(self):

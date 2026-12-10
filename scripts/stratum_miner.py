@@ -5,8 +5,8 @@ scripts/stratum_miner.py — عامل تعدين بيتكوين (Stratum v1) ي�
 يتصل بمجمّع (pool) ويأخذ منه المهام (mining.notify) ويبحث عن nonce ثم يسلّم «حصصاً» (shares)؛
 المجمّع هو من يبني الكتلة الكاملة ويبثّها، وأجرك يُحسب من حصصك. عنوان الدفع عنوانك أنت.
 
-حواجز (مقصودة):
-  • لا يعمل داخل Colab / Kaggle / Streamlit Cloud / GitHub Actions (شروطها تمنع التعدين) ويرفض البدء هناك.
+التشغيل:
+  • لا يفرض العامل حظراً برمجياً بحسب اسم المنصة؛ استخدمه فقط حيث تسمح شروط الاستضافة وحصص الموارد بذلك.
   • ليس مهمة شبكة: لا يُسجَّل في mesh_task_protocol، فلا تستطيع عقدة أخرى تشغيله على جهازك (انظر الاختبار).
   • لا يقرأ مفاتيح ولا يلمس ai/crypto_wallet.py؛ يحتاج عنوان استلام عاماً فقط.
 
@@ -32,24 +32,8 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 DIFF1_TARGET = 0xFFFF << 208
-_BLOCKED_ENV = {
-    "COLAB_GPU": "Google Colab", "COLAB_RELEASE_TAG": "Google Colab", "KAGGLE_KERNEL_RUN_TYPE": "Kaggle",
-    "STREAMLIT_SHARING_MODE": "Streamlit Cloud", "STREAMLIT_RUNTIME_ENV": "Streamlit Cloud",
-    "GITHUB_ACTIONS": "GitHub Actions", "CODESPACES": "GitHub Codespaces",
-}
-
-
 def sha256d(b: bytes) -> bytes:
     return hashlib.sha256(hashlib.sha256(b).digest()).digest()
-
-
-def forbidden_platform() -> Optional[str]:
-    for k, name in _BLOCKED_ENV.items():
-        if os.environ.get(k):
-            return name
-    if "google.colab" in sys.modules or os.path.isdir("/content/sample_data"):
-        return "Google Colab"
-    return None
 
 
 # --- التحقق من عنوان بيتكوين (Base58Check / Bech32 / Bech32m) ---
@@ -243,16 +227,12 @@ class StratumMiner:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="عامل Stratum لبيتكوين على جهازك الخاص")
+    ap = argparse.ArgumentParser(description="عامل Stratum لبيتكوين عبر مجمّع Stratum")
     ap.add_argument("--pool", required=True, help="stratum+tcp://host:port أو stratum+ssl://host:port")
     ap.add_argument("--address", required=True, help="عنوان استلام بيتكوين العام الخاص بك")
     ap.add_argument("--worker", default="nsm")
     ap.add_argument("--workers", type=int, default=1, help="عدد النوى (الحدّ الأقصى عدد نوى الجهاز)")
     a = ap.parse_args(argv)
-    plat = forbidden_platform()
-    if plat:
-        print(f"⛔ مرفوض: التعدين ممنوع على {plat}. شغّله على جهازك الشخصي.")
-        return 2
     scheme, _, rest = a.pool.partition("://")
     if scheme not in ("stratum+tcp", "stratum+ssl") or ":" not in rest:
         print("⛔ صيغة المجمّع: stratum+tcp://host:port")

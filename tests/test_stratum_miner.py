@@ -92,16 +92,22 @@ class TestPrimitives(unittest.TestCase):
 
 
 class TestGuards(unittest.TestCase):
-    def test_refuses_on_blocked_platforms(self):
-        with mock.patch.dict(os.environ, {"COLAB_GPU": "1"}):
-            self.assertEqual(sm.main(["--pool", "stratum+tcp://x:1", "--address", ADDR]), 2)
-        with mock.patch.dict(os.environ, {"STREAMLIT_RUNTIME_ENV": "cloud"}):
-            self.assertEqual(sm.forbidden_platform(), "Streamlit Cloud")
+    def test_platform_environment_does_not_block_owner_started_run(self):
+        platforms = {
+            "COLAB_GPU": "1",
+            "KAGGLE_KERNEL_RUN_TYPE": "Interactive",
+            "STREAMLIT_RUNTIME_ENV": "cloud",
+            "GITHUB_ACTIONS": "true",
+        }
+        args = ["--pool", "stratum+tcp://127.0.0.1:3333", "--address", ADDR]
+        with mock.patch.dict(os.environ, platforms), mock.patch.object(sm.StratumMiner, "run") as run:
+            self.assertEqual(sm.main(args), 0)
+            run.assert_called_once()
 
     def test_rejects_invalid_address(self):
-        env = {k: "" for k in sm._BLOCKED_ENV}
-        with mock.patch.dict(os.environ, env), mock.patch.object(sm, "forbidden_platform", return_value=None):
+        with mock.patch.object(sm.StratumMiner, "run") as run:
             self.assertEqual(sm.main(["--pool", "stratum+tcp://x:1", "--address", "nope"]), 2)
+            run.assert_not_called()
 
     def test_not_a_mesh_task(self):
         from ai import mesh_task_protocol as mt

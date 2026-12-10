@@ -174,6 +174,7 @@ class Chain:
         self.index: Dict[bytes, _Entry] = {}
         self._orphans: Dict[bytes, List[Block]] = {}
         self._orphan_count = 0
+        self._connected_this_add: List[Block] = []
         g = self._make_genesis()
         gh = g.hash()
         self.index[gh] = _Entry(g, 0, work_for_bits(g.header.bits), None)
@@ -276,6 +277,7 @@ class Chain:
     def add_block(self, block: Block) -> str:
         """added | reorg | side | duplicate | orphan | invalid:<سبب>"""
         with self._lock:
+            self._connected_this_add = []
             h = block.hash()
             if h in self.index:
                 return "duplicate"
@@ -298,7 +300,15 @@ class Chain:
             self._connect_orphans(h)
             return status
 
+    def add_block_and_collect(self, block: Block) -> tuple[str, List[Block]]:
+        """يضيف كتلة ويجمع ذرياً جميع الكتل التي اتصلت نتيجة وصولها."""
+        with self._lock:
+            status = self.add_block(block)
+            blocks, self._connected_this_add = self._connected_this_add, []
+            return status, blocks
+
     def _connect(self, block: Block, h: bytes, parent: _Entry) -> str:
+        self._connected_this_add.append(block)
         work = parent.work + work_for_bits(block.header.bits)
         self.index[h] = _Entry(block, parent.height + 1, work, block.header.prev)
         if work > self.index[self._tip].work:
@@ -380,26 +390,28 @@ class PowNode:
         except ValueError as exc:
             self.stats["rejected"] += 1
             return f"invalid:{exc}"
-        status = self.chain.add_block(block)
+        status, connected = self.chain.add_block_and_collect(block)
         if status.startswith("invalid"):
             self.stats["rejected"] += 1
         elif status in ("added", "reorg", "side"):
-            self.stats["accepted"] += 1
+            self.stats["accepted"] += max(1, len(connected))
             if status == "reorg":
                 self.stats["reorgs"] += 1
-            if self.broadcast:               # إعادة بث الكتل الجديدة فقط (duplicate تقطع الحلقات)
-                self.broadcast(block_dict, self.node_id)
+            if self.broadcast:               # بثّ كل كتلة اتصلت، ومنها أيتام رُبطوا بوصول آبائهم
+                for accepted_block in connected or [block]:
+                    self.broadcast(accepted_block.to_dict(), self.node_id)
         return status
 
     def mine_once(self, stop: Optional[threading.Event] = None, txs=()) -> Optional[str]:
         block = mine_block(self.chain, self.node_id, txs, stop)
         if block is None:
             return None
-        status = self.chain.add_block(block)
+        status, connected = self.chain.add_block_and_collect(block)
         if status in ("added", "reorg"):
             self.stats["mined"] += 1
             if self.broadcast:
-                self.broadcast(block.to_dict(), self.node_id)
+                for accepted_block in connected or [block]:
+                    self.broadcast(accepted_block.to_dict(), self.node_id)
         return status
 
     def run(self, stop: threading.Event, max_height: Optional[int] = None) -> None:
