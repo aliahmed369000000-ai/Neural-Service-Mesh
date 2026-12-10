@@ -6,11 +6,13 @@ NSM Distributed Node Launcher — مشغل العقد الموزعة لمشرو�
 """
 import argparse
 import asyncio
+import collections
 import logging
 import random
 import re
 import shutil
 import sys
+import time
 import os
 import json
 from pathlib import Path
@@ -22,6 +24,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 from ai.living_mesh import LivingMeshNode
 from ai.node_health_layer import NodeHealthLayer
 from ai.pow_network import PowNetworkService, pow_mining_enabled
+from ai.btc_p2p import btc_p2p_enabled, gateway_from_env
 from ai.mesh_network_config import public_url
 from ai.wallet_api import handle_wallet
 
@@ -87,6 +90,54 @@ async def handle_pow_status(request):
     if service is None:
         return web.json_response({"ok": False, "error": "pow_service_unavailable"}, status=503)
     return web.json_response(service.status())
+
+def _btc_auth_error(request):
+    """POST إلى شبكة Bitcoin الحقيقية يتطلب NSM_BTC_API_TOKEN (ترويسة Authorization: Bearer ...)."""
+    import hmac
+    token = os.getenv("NSM_BTC_API_TOKEN", "")
+    if not token:
+        return web.json_response({"ok": False, "error": "btc_api_token_not_configured"}, status=503)
+    got = request.headers.get("Authorization", "")
+    if not hmac.compare_digest(got.encode(), f"Bearer {token}".encode()):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    return None
+
+async def handle_btc_status(request):
+    """حالة بوابة Bitcoin P2P (أقران، mempool، عدّادات) + آخر الأحداث المستقبلة."""
+    gw = request.app.get("btc_gateway")
+    if gw is None:
+        return web.json_response({"ok": False, "error": "btc_gateway_disabled"}, status=503)
+    return web.json_response({"ok": True, **gw.status(), "recent": list(request.app["btc_recent"])})
+
+async def handle_btc_broadcast_tx(request):
+    """بث معاملة خام موقّعة مسبقاً: {"hex": "..."}. لا مفاتيح ولا توقيع هنا."""
+    gw = request.app.get("btc_gateway")
+    if gw is None:
+        return web.json_response({"ok": False, "error": "btc_gateway_disabled"}, status=503)
+    denied = _btc_auth_error(request)
+    if denied is not None:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+    rep = await gw.broadcast_tx(str((body or {}).get("hex", "")))
+    return web.json_response(rep, status=200 if rep.get("ok") else 400)
+
+async def handle_btc_submit_block(request):
+    """بث كتلة خام: {"hex": "..."} — تُقبل فقط إن حملت PoW حقيقياً؛ الشبكة هي الحَكَم النهائي."""
+    gw = request.app.get("btc_gateway")
+    if gw is None:
+        return web.json_response({"ok": False, "error": "btc_gateway_disabled"}, status=503)
+    denied = _btc_auth_error(request)
+    if denied is not None:
+        return denied
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+    rep = await gw.submit_block(str((body or {}).get("hex", "")))
+    return web.json_response(rep, status=200 if rep.get("ok") else 400)
 
 async def handle_dashboard(request):
     """لوحة حالة + آخر المهام/القرارات (jobs/decisions) مع تحديث دوري."""
@@ -1398,6 +1449,9 @@ async def main():
     parser.add_argument("--no-pow-mine", dest="pow_mine", action="store_false",
                         help="أوقف التعدين المحلي مع استمرار ترحيل والتحقق من كتل الأقران")
     parser.set_defaults(pow_mine=None)
+    parser.add_argument("--btc-p2p", dest="btc_p2p", action="store_true", default=None,
+                        help="اتصل بشبكة Bitcoin P2P الحقيقية (استقبال معاملات/كتل وبثها). معطّل افتراضياً؛ أو NSM_BTC_P2P=1")
+    parser.add_argument("--no-btc-p2p", dest="btc_p2p", action="store_false")
     parser.add_argument(
         "--tunnel", action="store_true",
         help="شغّل Cloudflare Quick Tunnel تلقائياً وأعلن رابطه العام كـ seed حقيقي (بدون بطاقة/حساب)",
@@ -1455,7 +1509,19 @@ async def main():
     app["node"] = node
     app["health"] = NodeHealthLayer(node)
     app["pow_network"] = pow_network
+    btc_gateway = None
+    app["btc_recent"] = collections.deque(maxlen=20)
+    if btc_p2p_enabled(args.btc_p2p, os.getenv("NSM_BTC_P2P")):
+        async def _on_btc_event(kind, data):
+            item = {k: v for k, v in data.items() if k != "hex"}
+            app["btc_recent"].append({"kind": kind, "ts": time.time(), **item})
+            logger.info("₿ btc %s %s", kind, item.get("txid") or item.get("hash"))
+        btc_gateway = gateway_from_env(on_event=_on_btc_event)
+        app["btc_gateway"] = btc_gateway
     app.add_routes([
+        web.get("/v2/btc/status", handle_btc_status),
+        web.post("/v2/btc/broadcast_tx", handle_btc_broadcast_tx),
+        web.post("/v2/btc/submit_block", handle_btc_submit_block),
         web.get("/status", handle_status),
         web.get("/health", handle_health),
         web.get("/v2/status", handle_v2_status),
@@ -1510,6 +1576,10 @@ async def main():
     if sync_report.get("peer_count"):
         logger.info("⛓️ Initial PoW chain sync: %s blocks accepted from %s peers",
                     sync_report.get("blocks_accepted"), sync_report.get("synced_peers"))
+
+    if btc_gateway is not None:
+        await btc_gateway.start()
+        logger.info("₿ Bitcoin P2P gateway started on %s (verification: structure+PoW only)", btc_gateway.net.name)
 
     if mining_enabled:
         pow_network.start_mining()
@@ -1581,6 +1651,8 @@ async def main():
         hb_task.cancel()
         pow_sync_task.cancel()
         pow_network.stop_mining()
+        if btc_gateway is not None:
+            await btc_gateway.stop()
         try:
             node.mark_offline()
         except Exception:
