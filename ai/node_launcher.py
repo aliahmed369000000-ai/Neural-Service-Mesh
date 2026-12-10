@@ -21,6 +21,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from ai.living_mesh import LivingMeshNode
 from ai.node_health_layer import NodeHealthLayer
+from ai.pow_network import PowNetworkService
 from ai.mesh_network_config import public_url
 from ai.wallet_api import handle_wallet
 
@@ -79,6 +80,13 @@ async def handle_v2_status(request):
     state = node._load_state()
     snap["federated_rounds"] = list((state.get("federated_rounds") or {}).keys())[-5:]
     return web.json_response(snap)
+
+async def handle_pow_status(request):
+    """حالة سلسلة إثبات العمل الداخلية والتعدين والبثّ بين أقران LivingMesh."""
+    service = request.app.get("pow_network")
+    if service is None:
+        return web.json_response({"ok": False, "error": "pow_service_unavailable"}, status=503)
+    return web.json_response(service.status())
 
 async def handle_dashboard(request):
     """لوحة حالة + آخر المهام/القرارات (jobs/decisions) مع تحديث دوري."""
@@ -1385,11 +1393,16 @@ async def main():
     parser.add_argument("--seed-host", type=str, help="Seed node host IP")
     parser.add_argument("--seed-port", type=int, help="Seed node port")
     parser.add_argument("--data-dir", type=str, help="Isolated data directory for this node")
+    parser.add_argument("--pow-mine", action="store_true",
+                        help="ابدأ تعدين سلسلة NSM الداخلية وبثّ الكتل للأقران")
     parser.add_argument(
         "--tunnel", action="store_true",
         help="شغّل Cloudflare Quick Tunnel تلقائياً وأعلن رابطه العام كـ seed حقيقي (بدون بطاقة/حساب)",
     )
     args = parser.parse_args()
+    pow_mining_enabled = args.pow_mine or os.getenv("NSM_POW_MINING", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
 
     node_id = args.id or os.getenv("NODE_ID", "mesh_seed")
     bind_host = args.host
@@ -1417,6 +1430,7 @@ async def main():
 
     logger.info(f"🔮 Initializing node id={node_id} data_dir={data_dir}")
     node = LivingMeshNode(node_id=node_id, host=node_host, port=port, data_dir=data_dir)
+    pow_network = PowNetworkService(node, asyncio.get_running_loop())
     if tunnel_host:
         # Cloudflare Tunnel يعرض 443 فقط للخارج؛ الاستماع المحلي يبقى على port الأصلي
         node.port = 443
@@ -1439,10 +1453,12 @@ async def main():
     app = web.Application()
     app["node"] = node
     app["health"] = NodeHealthLayer(node)
+    app["pow_network"] = pow_network
     app.add_routes([
         web.get("/status", handle_status),
         web.get("/health", handle_health),
         web.get("/v2/status", handle_v2_status),
+        web.get("/v2/pow/status", handle_pow_status),
         web.get("/v2/join-info", handle_join_info),
         web.post("/v2/join", handle_join),
         web.post("/v2/accept-peer-key", handle_accept_peer_key),
@@ -1489,6 +1505,11 @@ async def main():
         except Exception as e:
             logger.warning(f"⚠️ request_peers failed: {e}")
 
+    if pow_mining_enabled:
+        pow_network.start_mining()
+        logger.info("⛏️ NSM PoW mining active; peers verify and ACK each block (target: 1s)")
+    else:
+        logger.info("NSM PoW relay ready; start local mining with --pow-mine or NSM_POW_MINING=1")
     logger.info(f"🚀 NSM Node '{node.node_id}' LIVE on {bind_host}:{port} (advertise {node_host}:{node.port})")
 
     stop_event = asyncio.Event()
@@ -1537,6 +1558,7 @@ async def main():
     finally:
         stop_event.set()
         hb_task.cancel()
+        pow_network.stop_mining()
         try:
             node.mark_offline()
         except Exception:

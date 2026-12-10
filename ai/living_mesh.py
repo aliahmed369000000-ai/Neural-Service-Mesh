@@ -1638,6 +1638,17 @@ class LivingMeshNode:
             elif kind == "ping_response":
                 # يُعالَج عادةً داخل measure/ping المنتظر للرد — نسجّل فقط
                 logger.debug(f"📶 ping_response from {sender_id}: {exp_data}")
+            elif kind == "pow_block":
+                service = getattr(self, "_pow_service", None)
+                if service is None:
+                    ack = {"ok": False, "status": "pow_service_unavailable"}
+                else:
+                    ack = await service.receive_block_message(exp_data or {}, sender_id=sender_id)
+                if websocket is not None:
+                    ack_msg = self._build_signed_response(
+                        "pow_block_ack", ack, recipient_id=sender_id
+                    )
+                    await self._send_signed_message(websocket, ack_msg)
             elif kind == "relay_task":
                 # #3 تمرير رسالة عبر عقدة وسيطة عند تعذر الاتصال المباشر
                 await self._handle_relay_task(exp_data or {}, sender_id=sender_id, hops=hops)
