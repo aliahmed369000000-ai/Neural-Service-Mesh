@@ -21,7 +21,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from ai.living_mesh import LivingMeshNode
 from ai.node_health_layer import NodeHealthLayer
-from ai.pow_network import PowNetworkService
+from ai.pow_network import PowNetworkService, pow_mining_enabled
 from ai.mesh_network_config import public_url
 from ai.wallet_api import handle_wallet
 
@@ -1393,16 +1393,17 @@ async def main():
     parser.add_argument("--seed-host", type=str, help="Seed node host IP")
     parser.add_argument("--seed-port", type=int, help="Seed node port")
     parser.add_argument("--data-dir", type=str, help="Isolated data directory for this node")
-    parser.add_argument("--pow-mine", action="store_true",
-                        help="ابدأ تعدين سلسلة NSM الداخلية وبثّ الكتل للأقران")
+    parser.add_argument("--pow-mine", dest="pow_mine", action="store_true", default=None,
+                        help="فعّل تعدين سلسلة NSM الداخلية (مفعّل افتراضياً)")
+    parser.add_argument("--no-pow-mine", dest="pow_mine", action="store_false",
+                        help="أوقف التعدين المحلي مع استمرار ترحيل والتحقق من كتل الأقران")
+    parser.set_defaults(pow_mine=None)
     parser.add_argument(
         "--tunnel", action="store_true",
         help="شغّل Cloudflare Quick Tunnel تلقائياً وأعلن رابطه العام كـ seed حقيقي (بدون بطاقة/حساب)",
     )
     args = parser.parse_args()
-    pow_mining_enabled = args.pow_mine or os.getenv("NSM_POW_MINING", "0").strip().lower() in {
-        "1", "true", "yes", "on"
-    }
+    mining_enabled = pow_mining_enabled(args.pow_mine, os.getenv("NSM_POW_MINING"))
 
     node_id = args.id or os.getenv("NODE_ID", "mesh_seed")
     bind_host = args.host
@@ -1505,11 +1506,11 @@ async def main():
         except Exception as e:
             logger.warning(f"⚠️ request_peers failed: {e}")
 
-    if pow_mining_enabled:
+    if mining_enabled:
         pow_network.start_mining()
-        logger.info("⛏️ NSM PoW mining active; peers verify and ACK each block (target: 1s)")
+        logger.info("⛏️ NSM PoW mining active on this node; peers verify and ACK each block (target: 1s)")
     else:
-        logger.info("NSM PoW relay ready; start local mining with --pow-mine or NSM_POW_MINING=1")
+        logger.info("NSM PoW mining disabled; relay and peer verification remain active")
     logger.info(f"🚀 NSM Node '{node.node_id}' LIVE on {bind_host}:{port} (advertise {node_host}:{node.port})")
 
     stop_event = asyncio.Event()

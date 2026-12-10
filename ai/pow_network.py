@@ -14,6 +14,15 @@ POW_BLOCK_ACK_KIND = "pow_block_ack"
 DEFAULT_ACK_TIMEOUT_SEC = 1.0
 
 
+def pow_mining_enabled(cli_override: Optional[bool] = None, env_value: Optional[str] = None) -> bool:
+    """التعدين مفعّل افتراضياً لكل عقدة، مع احترام تعطيل CLI أو البيئة."""
+    if cli_override is not None:
+        return bool(cli_override)
+    if env_value is None:
+        return True
+    return str(env_value).strip().lower() in {"1", "true", "yes", "on"}
+
+
 class PowNetworkService:
     """عامل شبكة لعقدة PoW واحدة فوق قناة LivingMesh الموقعة والمشفرة.
 
@@ -139,13 +148,18 @@ class PowNetworkService:
         return report
 
     def _mine_loop(self) -> None:
-        """تعدين محلي مع احترام target_spacing ومن دون استهلاك CPU بين الكتل."""
+        """تعدين مستقل مع احترام الفاصل، والاستئناف فور وصول كتلة جديدة من قرين."""
         spacing = max(0.1, float(self.pow_node.chain.params.target_spacing))
         while not self._stop.is_set():
             started = time.monotonic()
             result = self.pow_node.mine_once(self._stop)
             if result in ("added", "reorg"):
-                self._stop.wait(max(0.0, spacing - (time.monotonic() - started)))
+                mined_tip = self.pow_node.chain.tip_hash()
+                deadline = started + spacing
+                while not self._stop.is_set() and time.monotonic() < deadline:
+                    if self.pow_node.chain.tip_hash() != mined_tip:
+                        break
+                    self._stop.wait(min(0.05, max(0.0, deadline - time.monotonic())))
             elif result is None:
                 self._stop.wait(0.05)
 
