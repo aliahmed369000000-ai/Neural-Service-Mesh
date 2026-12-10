@@ -25,6 +25,7 @@ from ai.living_mesh import LivingMeshNode
 from ai.node_health_layer import NodeHealthLayer
 from ai.pow_network import PowNetworkService, pow_mining_enabled
 from ai.btc_p2p import btc_p2p_enabled, gateway_from_env
+from ai.btc_mesh_bridge import BtcMeshBridge
 from ai.mesh_network_config import public_url
 from ai.wallet_api import handle_wallet
 
@@ -107,7 +108,9 @@ async def handle_btc_status(request):
     gw = request.app.get("btc_gateway")
     if gw is None:
         return web.json_response({"ok": False, "error": "btc_gateway_disabled"}, status=503)
-    return web.json_response({"ok": True, **gw.status(), "recent": list(request.app["btc_recent"])})
+    bridge = request.app.get("btc_bridge")
+    return web.json_response({"ok": True, **gw.status(), "recent": list(request.app["btc_recent"]),
+                              "mesh_bridge": bridge.status() if bridge else None})
 
 async def handle_btc_broadcast_tx(request):
     """بث معاملة خام موقّعة مسبقاً: {"hex": "..."}. لا مفاتيح ولا توقيع هنا."""
@@ -1516,8 +1519,11 @@ async def main():
             item = {k: v for k, v in data.items() if k != "hex"}
             app["btc_recent"].append({"kind": kind, "ts": time.time(), **item})
             logger.info("₿ btc %s %s", kind, item.get("txid") or item.get("hash"))
+            await btc_bridge.publish_event(kind, data)
         btc_gateway = gateway_from_env(on_event=_on_btc_event)
+        btc_bridge = BtcMeshBridge(node, btc_gateway)
         app["btc_gateway"] = btc_gateway
+        app["btc_bridge"] = btc_bridge
     app.add_routes([
         web.get("/v2/btc/status", handle_btc_status),
         web.post("/v2/btc/broadcast_tx", handle_btc_broadcast_tx),

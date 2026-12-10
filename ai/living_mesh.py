@@ -1659,6 +1659,19 @@ class LivingMeshNode:
                         "pow_block_ack", ack, recipient_id=sender_id
                     )
                     await self._send_signed_message(websocket, ack_msg)
+            elif kind == "btc_event":
+                bridge = getattr(self, "_btc_bridge", None)
+                if bridge is not None:
+                    bridge.receive_event(exp_data or {}, sender_id=sender_id)
+            elif kind == "btc_submit":
+                bridge = getattr(self, "_btc_bridge", None)
+                if bridge is None:
+                    ack = {"ok": False, "error": "btc_bridge_unavailable"}
+                else:
+                    ack = await bridge.handle_submit(exp_data or {}, sender_id=sender_id)
+                if websocket is not None:
+                    ack_msg = self._build_signed_response("btc_submit_ack", ack, recipient_id=sender_id)
+                    await self._send_signed_message(websocket, ack_msg)
             elif kind == "relay_task":
                 # #3 تمرير رسالة عبر عقدة وسيطة عند تعذر الاتصال المباشر
                 await self._handle_relay_task(exp_data or {}, sender_id=sender_id, hops=hops)
