@@ -1638,6 +1638,16 @@ class LivingMeshNode:
             elif kind == "ping_response":
                 # يُعالَج عادةً داخل measure/ping المنتظر للرد — نسجّل فقط
                 logger.debug(f"📶 ping_response from {sender_id}: {exp_data}")
+            elif kind == "pow_chain_sync_request":
+                service = getattr(self, "_pow_service", None)
+                result = service.chain_sync_page(exp_data or {}) if service is not None else {
+                    "ok": False, "error": "pow_service_unavailable"
+                }
+                if websocket is not None:
+                    sync_msg = self._build_signed_response(
+                        "pow_chain_sync_result", result, recipient_id=sender_id
+                    )
+                    await self._send_signed_message(websocket, sync_msg)
             elif kind == "pow_block":
                 service = getattr(self, "_pow_service", None)
                 if service is None:

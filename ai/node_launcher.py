@@ -1506,6 +1506,11 @@ async def main():
         except Exception as e:
             logger.warning(f"⚠️ request_peers failed: {e}")
 
+    sync_report = await pow_network.sync_from_peers()
+    if sync_report.get("peer_count"):
+        logger.info("⛓️ Initial PoW chain sync: %s blocks accepted from %s peers",
+                    sync_report.get("blocks_accepted"), sync_report.get("synced_peers"))
+
     if mining_enabled:
         pow_network.start_mining()
         logger.info("⛏️ NSM PoW mining active on this node; peers verify and ACK each block (target: 1s)")
@@ -1514,6 +1519,21 @@ async def main():
     logger.info(f"🚀 NSM Node '{node.node_id}' LIVE on {bind_host}:{port} (advertise {node_host}:{node.port})")
 
     stop_event = asyncio.Event()
+
+    async def pow_sync_loop():
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=15.0)
+            except asyncio.TimeoutError:
+                try:
+                    report = await pow_network.sync_from_peers()
+                    if report.get("blocks_accepted"):
+                        logger.info("⛓️ PoW anti-entropy: accepted %s missing blocks",
+                                    report["blocks_accepted"])
+                except Exception as exc:
+                    logger.warning("PoW chain sync failed: %s", exc)
+
+    pow_sync_task = asyncio.create_task(pow_sync_loop())
 
     async def heartbeat_loop():
         tick = 0
@@ -1559,6 +1579,7 @@ async def main():
     finally:
         stop_event.set()
         hb_task.cancel()
+        pow_sync_task.cancel()
         pow_network.stop_mining()
         try:
             node.mark_offline()

@@ -311,7 +311,10 @@ class Chain:
         self._connected_this_add.append(block)
         work = parent.work + work_for_bits(block.header.bits)
         self.index[h] = _Entry(block, parent.height + 1, work, block.header.prev)
-        if work > self.index[self._tip].work:
+        current = self.index[self._tip]
+        # كسر تعادل العمل بقاعدة حتمية كي تتقارب العقد التي ترى كتل الفرع نفسها
+        # بترتيبات وصول مختلفة؛ العمل الأعلى يبقى دائماً المعيار الأول.
+        if work > current.work or (work == current.work and h < self._tip):
             reorg = block.header.prev != self._tip
             self._tip = h
             return "reorg" if reorg else "added"
@@ -384,7 +387,7 @@ class PowNode:
         self.broadcast = broadcast          # broadcast(block_dict, sender_id)
         self.stats = {"mined": 0, "accepted": 0, "rejected": 0, "reorgs": 0}
 
-    def receive_block(self, block_dict: Dict[str, Any], sender: str = "") -> str:
+    def receive_block(self, block_dict: Dict[str, Any], sender: str = "", *, broadcast: bool = True) -> str:
         try:
             block = Block.from_dict(block_dict)
         except ValueError as exc:
@@ -397,7 +400,7 @@ class PowNode:
             self.stats["accepted"] += max(1, len(connected))
             if status == "reorg":
                 self.stats["reorgs"] += 1
-            if self.broadcast:               # بثّ كل كتلة اتصلت، ومنها أيتام رُبطوا بوصول آبائهم
+            if broadcast and self.broadcast:  # بثّ الكتل الواردة العادية، لا دفعات المزامنة
                 for accepted_block in connected or [block]:
                     self.broadcast(accepted_block.to_dict(), self.node_id)
         return status
