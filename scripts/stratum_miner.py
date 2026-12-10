@@ -7,7 +7,6 @@ scripts/stratum_miner.py — عامل تعدين بيتكوين (Stratum v1) ي�
 
 حواجز (مقصودة):
   • لا يعمل داخل Colab / Kaggle / Streamlit Cloud / GitHub Actions (شروطها تمنع التعدين) ويرفض البدء هناك.
-  • لا بدء إلا بـ --confirm-own-hardware: تُقرّ أن الجهاز جهازك وأن لك الإذن باستهلاك طاقته.
   • ليس مهمة شبكة: لا يُسجَّل في mesh_task_protocol، فلا تستطيع عقدة أخرى تشغيله على جهازك (انظر الاختبار).
   • لا يقرأ مفاتيح ولا يلمس ai/crypto_wallet.py؛ يحتاج عنوان استلام عاماً فقط.
 
@@ -15,7 +14,7 @@ scripts/stratum_miner.py — عامل تعدين بيتكوين (Stratum v1) ي�
 حصصاً بلا دفعة (أغلب المجمّعات لها حدّ أدنى للدفع). الاستخدام تعليمي/تجريبي.
 
 مثال:  python scripts/stratum_miner.py --pool stratum+tcp://pool.example.com:3333 \\
-          --address bc1q... --worker nsm1 --workers 2 --confirm-own-hardware
+          --address bc1q... --worker nsm1 --workers 2
 """
 from __future__ import annotations
 
@@ -249,14 +248,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--address", required=True, help="عنوان استلام بيتكوين العام الخاص بك")
     ap.add_argument("--worker", default="nsm")
     ap.add_argument("--workers", type=int, default=1, help="عدد النوى (الحدّ الأقصى عدد نوى الجهاز)")
-    ap.add_argument("--confirm-own-hardware", action="store_true", help="أقرّ أن الجهاز جهازي ولي الإذن باستهلاكه")
     a = ap.parse_args(argv)
     plat = forbidden_platform()
     if plat:
         print(f"⛔ مرفوض: التعدين ممنوع على {plat}. شغّله على جهازك الشخصي.")
-        return 2
-    if not a.confirm_own_hardware:
-        print("⛔ أضف --confirm-own-hardware للإقرار بأن الجهاز جهازك.")
         return 2
     scheme, _, rest = a.pool.partition("://")
     if scheme not in ("stratum+tcp", "stratum+ssl") or ":" not in rest:

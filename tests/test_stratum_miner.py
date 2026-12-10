@@ -94,15 +94,14 @@ class TestPrimitives(unittest.TestCase):
 class TestGuards(unittest.TestCase):
     def test_refuses_on_blocked_platforms(self):
         with mock.patch.dict(os.environ, {"COLAB_GPU": "1"}):
-            self.assertEqual(sm.main(["--pool", "stratum+tcp://x:1", "--address", ADDR, "--confirm-own-hardware"]), 2)
+            self.assertEqual(sm.main(["--pool", "stratum+tcp://x:1", "--address", ADDR]), 2)
         with mock.patch.dict(os.environ, {"STREAMLIT_RUNTIME_ENV": "cloud"}):
             self.assertEqual(sm.forbidden_platform(), "Streamlit Cloud")
 
-    def test_requires_confirmation_and_valid_address(self):
+    def test_rejects_invalid_address(self):
         env = {k: "" for k in sm._BLOCKED_ENV}
         with mock.patch.dict(os.environ, env), mock.patch.object(sm, "forbidden_platform", return_value=None):
-            self.assertEqual(sm.main(["--pool", "stratum+tcp://x:1", "--address", ADDR]), 2)
-            self.assertEqual(sm.main(["--pool", "stratum+tcp://x:1", "--address", "nope", "--confirm-own-hardware"]), 2)
+            self.assertEqual(sm.main(["--pool", "stratum+tcp://x:1", "--address", "nope"]), 2)
 
     def test_not_a_mesh_task(self):
         from ai import mesh_task_protocol as mt
