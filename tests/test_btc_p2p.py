@@ -630,6 +630,21 @@ class TestGatewayHeaderSync(unittest.IsolatedAsyncioTestCase):
         # الإصدار التالي من version يعلن ارتفاع سلسلتنا لا الصفر
         self.assertEqual(self.gw.current_height(), 3)
 
+    async def test_orphan_block_is_refetched_once_its_header_arrives(self):
+        blocks = _chain_blocks(2)
+        await self.peer.send("inv", bp.build_inv([(bp.MSG_BLOCK, blocks[1][1].hash())]))   # إعلان ⇒ نطلبها ونعلّمها «مرئية»
+        await self.peer.expect("getdata")
+        await self.peer.send("block", blocks[1][0])                      # الكتلة 2 قبل معرفة الكتلة 1
+        await self._wait(lambda: self.gw.stats["block_orphans"] == 1, "orphan not counted")
+        await self.peer.expect("getheaders")
+        self.assertEqual(self.gw.stats["block_received"], 0)
+        await self.peer.send("headers", self._headers_msg([b.header for _, b in blocks]))
+        gd = bp.parse_inv(await self.peer.expect("getdata"))
+        self.assertEqual(gd, [(bp.MSG_WITNESS_BLOCK, b.hash()) for _, b in blocks])   # الكتلة اليتيمة تُطلب ثانية
+        await self.peer.send("block", blocks[0][0])
+        await self.peer.send("block", blocks[1][0])
+        await self._wait(lambda: self.gw.stats["block_received"] == 2, "blocks not received after refetch")
+
     async def test_block_connected_to_known_header_reports_height(self):
         blocks = _chain_blocks(2)
         await self.peer.send("headers", self._headers_msg([b.header for _, b in blocks]))

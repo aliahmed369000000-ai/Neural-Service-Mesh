@@ -858,6 +858,9 @@ class _Seen:
             self._d.popitem(last=False)
         return True
 
+    def discard(self, k: bytes) -> None:
+        self._d.pop(k, None)
+
     def __contains__(self, k: bytes) -> bool:
         return k in self._d
 
@@ -1141,6 +1144,7 @@ class PeerConnection:
             err, _ = gw.chain.add_header(block.header)
             if err == "unknown_parent":
                 gw.stats["block_orphans"] += 1             # لا نعرف سلفها بعد: ليست مخالفة؛ اطلب الترويسات الناقصة
+                gw._seen_block.discard(block.hash())       # كي تُطلَب الكتلة ثانيةً حين تصل ترويستها (وإلا تضيع)
                 await self.request_headers()
                 return
             if err:
