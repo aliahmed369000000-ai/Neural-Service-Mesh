@@ -539,6 +539,7 @@ class HeaderChain:
         self._forks: "OrderedDict[bytes, Tuple[bytes, int]]" = OrderedDict()
         self._tip_work = block_work(_hdr_bits(net.genesis_header))
         self.stats = {"reorgs": 0, "max_reorg_depth": 0}
+        self._dirty_from: Optional[int] = None     # أدنى ارتفاع تغيّر بإعادة تنظيم منذ آخر حفظ
 
     # --- استعلامات ---------------------------------------------------------
     @property
@@ -703,21 +704,52 @@ class HeaderChain:
     # --- الحفظ والتحميل ----------------------------------------------------
     _FILE_MAGIC = b"NSMHDR1\n"
 
+    def _file_prefix(self) -> bytes:
+        return self._FILE_MAGIC + self.net.name.encode() + b"\n"
+
     def save(self, path: str) -> int:
-        """يحفظ السلسلة الرئيسة ذرّياً (ملف مؤقت ثم replace). يعيد الارتفاع المحفوظ."""
+        """حفظ كامل ذرّي (ملف مؤقت + fsync + replace). يعيد الارتفاع المحفوظ."""
         height = self.height
         blob = bytes(self._hdr[80:(height + 1) * 80])
         tmp = f"{path}.tmp{os.getpid()}"
-        d = os.path.dirname(os.path.abspath(path))
-        os.makedirs(d, exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(tmp, "wb") as f:
-            f.write(self._FILE_MAGIC + self.net.name.encode() + b"\n" + blob)
+            f.write(self._file_prefix() + blob)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        self._dirty_from = None
         return height
 
-    def load(self, path: str, now: Optional[float] = None) -> int:
+    def prepare_increment(self, saved_height: int) -> Optional[Tuple[int, bytes, int]]:
+        """لقطة سريعة (في خيط الحلقة) لما يلزم إلحاقه: (أول ارتفاع، بايتات، الارتفاع الجديد) أو None إن لا جديد.
+        إن أعيد تنظيم السلسلة تحت الارتفاع المحفوظ يبدأ الإلحاق من أدنى ارتفاع تغيّر (يُقتطع الملف عنده)."""
+        height = self.height
+        start = saved_height + 1
+        if self._dirty_from is not None:
+            start = min(start, max(1, self._dirty_from))
+        if start > height and self._dirty_from is None:
+            return None
+        self._dirty_from = None
+        return start, bytes(self._hdr[start * 80:(height + 1) * 80]), height
+
+    def write_increment(self, path: str, plan: Tuple[int, bytes, int]) -> int:
+        """يكتب لقطة prepare_increment (يصلح للتشغيل في خيط منفصل). ملف غائب/أقصر من اللازم → خطأ OSError
+        ليعيد المستدعي الحفظ الكاملَ. انقطاع منتصف الكتابة آمن: load يُبقي البادئة الصالحة ويتجاهل الذيل الناقص."""
+        start, chunk, height = plan
+        prefix = self._file_prefix()
+        keep = len(prefix) + (start - 1) * 80
+        with open(path, "r+b") as f:
+            if f.read(len(prefix)) != prefix or os.fstat(f.fileno()).st_size < keep:
+                raise OSError("headers_file_mismatch")
+            f.truncate(keep)
+            f.seek(keep)
+            f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        return height
+
+    def load(self, path: str, now: Optional[float] = None, progress: Optional[Callable[[int, int], None]] = None) -> int:
         """يحمّل ترويسات محفوظة مع إعادة تحقق كاملة من كل واحدة (لا ثقة بالملف). يتوقف عند أول ترويسة
         غير صالحة ويُبقي البادئة الصالحة. يعيد عدد الترويسات المضافة؛ ملف غائب/تالف/لشبكة أخرى → 0."""
         try:
@@ -737,6 +769,8 @@ class HeaderChain:
             if err or status != "extended":
                 break
             added += 1
+            if progress is not None and added % 250_000 == 0:
+                progress(added, len(body) // 80)
         return added
 
     def _reorganize(self, path: List[bytes], fork_point: int, new_work: int) -> None:
@@ -753,6 +787,8 @@ class HeaderChain:
             self._idx[hsh] = len(self._hdr) // 80 - 1
         self._tip_hash = path[-1]
         self._tip_work = new_work
+        lo = fork_point + 1
+        self._dirty_from = lo if self._dirty_from is None else min(self._dirty_from, lo)
         self.stats["reorgs"] += 1
         self.stats["max_reorg_depth"] = max(self.stats["max_reorg_depth"], depth)
 
@@ -1156,6 +1192,7 @@ class BitcoinGateway:
         self.headers_file = headers_file if self.chain is not None else None
         self._saved_height = 0
         self._saver: Optional[asyncio.Task] = None
+        self._save_lock = asyncio.Lock()
         self.headers_loaded = 0
         self.max_outbound, self.max_inbound = max(0, max_outbound), max(0, max_inbound)
         self.fixed_peers = list(peers or [])
@@ -1189,24 +1226,36 @@ class BitcoinGateway:
         return self.chain.height if self.chain is not None else self.start_height
 
     # --- دورة الحياة ------------------------------------------------------
-    def _persist_headers(self) -> None:
-        if self.chain is None or not self.headers_file or self.chain.height == self._saved_height:
+    async def _persist_headers(self) -> None:
+        """حفظ إلحاقي خارج حلقة الشبكة (to_thread)؛ عند فشله (ملف مفقود/غير متطابق) حفظ كامل ذرّي."""
+        if self.chain is None or not self.headers_file:
             return
-        try:
-            self._saved_height = self.chain.save(self.headers_file)
-        except OSError:
-            self.stats["internal_errors"] += 1
+        async with self._save_lock:
+            try:
+                plan = self.chain.prepare_increment(self._saved_height)
+                if plan is None:
+                    return
+                try:
+                    self._saved_height = await asyncio.to_thread(self.chain.write_increment, self.headers_file, plan)
+                except OSError:
+                    self._saved_height = await asyncio.to_thread(self.chain.save, self.headers_file)
+            except Exception as e:                  # الحفظ لا يُسقط البوابة
+                self.stats["internal_errors"] += 1
+                logger.warning("headers save failed: %s", e)
 
     async def _saver_loop(self) -> None:
         while not self._stop.is_set():
             await asyncio.sleep(30)
-            self._persist_headers()
+            await self._persist_headers()
 
     async def start(self) -> None:
         self._stop.clear()
         if self.chain is not None and self.headers_file:
-            self.headers_loaded = self.chain.load(self.headers_file)
+            def _prog(done: int, total: int) -> None:
+                logger.info("headers load: %d/%d re-verified", done, total)
+            self.headers_loaded = await asyncio.to_thread(self.chain.load, self.headers_file, None, _prog)
             self._saved_height = self.chain.height
+            logger.info("headers loaded from disk: %d (height %d)", self.headers_loaded, self.chain.height)
             self._saver = asyncio.create_task(self._saver_loop())
         if self.listen_port is not None and self.max_inbound > 0:
             self._server = await asyncio.start_server(self._accept, self.listen_host, self.listen_port)
@@ -1220,7 +1269,7 @@ class BitcoinGateway:
             self._saver.cancel()
             await asyncio.gather(self._saver, return_exceptions=True)
             self._saver = None
-        self._persist_headers()
+        await self._persist_headers()
         if self._server:
             self._server.close()
             await self._server.wait_closed()

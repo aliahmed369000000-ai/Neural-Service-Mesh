@@ -795,3 +795,93 @@ class TestHeaderPersistence(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bp.gateway_from_env().headers_file, "/tmp/x_nsm_h.bin")
         finally:
             del os.environ["NSM_BTC_HEADERS"], os.environ["NSM_BTC_HEADERS_FILE"]
+
+
+class TestIncrementalHeaderSave(unittest.IsolatedAsyncioTestCase):
+    def _grow(self, ch, n, t0=1_700_000_100, merkle=b"\x22" * 32, prev=None):
+        prev = prev or ch.tip_hash
+        for i in range(n):
+            h = mine_header(prev, ch.net.pow_limit_bits, t0 + i * 10, merkle=merkle)
+            self.assertIn(ch.add_header(h, NOW)[0], (None,))
+            prev = _hash(h)
+
+    def _inc(self, ch, path, saved):
+        plan = ch.prepare_increment(saved)
+        return saved if plan is None else ch.write_increment(path, plan)
+
+    def test_append_matches_full_save_and_noop_when_unchanged(self):
+        import os, tempfile
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        self._grow(ch, 3)
+        with tempfile.TemporaryDirectory() as d:
+            p, full = os.path.join(d, "h.bin"), os.path.join(d, "full.bin")
+            saved = ch.save(p)
+            self.assertIsNone(ch.prepare_increment(saved))                # لا جديد
+            self._grow(ch, 4, t0=1_700_001_000)
+            saved = self._inc(ch, p, saved)
+            self.assertEqual(saved, 7)
+            ch.save(full)
+            self.assertEqual(open(p, "rb").read(), open(full, "rb").read())
+            self.assertEqual(bp.HeaderChain(net).load(p, NOW), 7)
+
+    def test_reorg_below_saved_height_truncates_then_appends(self):
+        import os, tempfile
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        self._grow(ch, 5)
+        with tempfile.TemporaryDirectory() as d:
+            p, full = os.path.join(d, "h.bin"), os.path.join(d, "full.bin")
+            saved = ch.save(p)                                           # 5
+            fork_prev = _hash(ch.header_at(2))
+            self._grow(ch, 5, t0=1_700_002_000, merkle=b"\x33" * 32, prev=fork_prev)   # فرع أطول من الارتفاع 2
+            self.assertEqual((ch.height, ch.stats["reorgs"]), (7, 1))
+            saved = self._inc(ch, p, saved)
+            self.assertEqual(saved, 7)
+            ch.save(full)
+            self.assertEqual(open(p, "rb").read(), open(full, "rb").read())
+            ch2 = bp.HeaderChain(net)
+            self.assertEqual((ch2.load(p, NOW), ch2.tip_hash), (7, ch.tip_hash))
+
+    def test_missing_or_mismatched_file_raises_for_full_fallback(self):
+        import os, tempfile
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        self._grow(ch, 2)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "h.bin")
+            ch.save(p)
+            self._grow(ch, 2, t0=1_700_001_000)
+            with self.assertRaises(OSError):
+                ch.write_increment(os.path.join(d, "none.bin"), ch.prepare_increment(2))
+            open(p, "wb").write(b"junk")
+            ch._dirty_from = None
+            with self.assertRaises(OSError):
+                ch.write_increment(p, (3, b"x" * 160, 4))
+
+    async def test_gateway_appends_without_rewriting_and_falls_back(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "h.bin")
+            gw = bp.BitcoinGateway("regtest", max_outbound=0, track_headers=True, headers_file=p)
+            await gw.start()
+            try:
+                prev, ts = gw.chain.tip_hash, 1_296_688_700
+                for i in range(2):
+                    h = mine_header(prev, gw.chain.net.pow_limit_bits, ts + i * 10)
+                    gw.chain.add_header(h); prev = _hash(h)
+                await gw._persist_headers()
+                ino1 = os.stat(p).st_ino
+                for i in range(2, 4):
+                    h = mine_header(prev, gw.chain.net.pow_limit_bits, ts + i * 10)
+                    gw.chain.add_header(h); prev = _hash(h)
+                await gw._persist_headers()
+                self.assertEqual(os.stat(p).st_ino, ino1)                 # إلحاق في نفس الملف لا استبدال
+                self.assertEqual(gw._saved_height, 4)
+                os.remove(p)                                              # ملف مفقود ⇒ حفظ كامل
+                h = mine_header(prev, gw.chain.net.pow_limit_bits, ts + 99)
+                gw.chain.add_header(h)
+                await gw._persist_headers()
+                self.assertEqual((gw._saved_height, bp.HeaderChain(gw.chain.net).load(p)), (5, 5))
+            finally:
+                await gw.stop()
