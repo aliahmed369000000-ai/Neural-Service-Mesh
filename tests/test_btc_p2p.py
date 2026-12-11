@@ -885,3 +885,78 @@ class TestIncrementalHeaderSave(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((gw._saved_height, bp.HeaderChain(gw.chain.net).load(p)), (5, 5))
             finally:
                 await gw.stop()
+
+
+def _slow_expected_min_diff(ch, parent_hash, parent_height, new_time):
+    """مرجع بطيء (الخوارزمية الأصلية بالمشي على الأسلاف) لمقارنته بمسار O(1)."""
+    net = ch.net
+    anc = ch._ancestors(parent_hash, min(net.retarget_interval, parent_height + 1))
+    parent = anc[0]
+    if new_time > bp._hdr_time(parent) + 2 * bp.POW_SPACING:
+        return net.pow_limit_bits
+    i = 0
+    while ((parent_height - i) % net.retarget_interval != 0 and bp._hdr_bits(anc[i]) == net.pow_limit_bits
+           and i + 1 < len(anc)):
+        i += 1
+    return bp._hdr_bits(anc[i])
+
+
+class TestMinDiffFastPath(unittest.TestCase):
+    NET_KW = dict(no_retarget=False, allow_min_diff=True, retarget_interval=8)
+
+    def _net(self):
+        return _custom_net(**self.NET_KW)
+
+    def test_fast_path_matches_reference_on_random_chain_and_reorg(self):
+        import random
+        rnd = random.Random(7)
+        net = self._net()
+        ch = bp.HeaderChain(net)
+        ts = 1_700_000_100
+        prev = ch.tip_hash
+        seen_min, seen_walk = 0, 0
+        for i in range(70):
+            ts += rnd.choice([10, 60, 600, 600, 1300, 1500])          # بعضها > 20 دقيقة ⇒ صعوبة دنيا
+            parent_h = ch.height_of(prev)
+            want = _slow_expected_min_diff(ch, prev, parent_h, ts) if (parent_h + 1) % 8 else None
+            if want is None:
+                want = ch._expected_bits(prev, parent_h, ts, ch._ancestors(prev, bp.MEDIAN_TIME_SPAN))
+            self.assertEqual(ch._expected_bits(prev, parent_h, ts, ch._ancestors(prev, bp.MEDIAN_TIME_SPAN)), want)
+            seen_min += want == net.pow_limit_bits
+            seen_walk += (parent_h + 1) % 8 != 0 and want != net.pow_limit_bits
+            h = mine_header(prev, want, ts)
+            self.assertEqual(ch.add_header(h, NOW)[0], None)
+            prev = _hash(h)
+        self.assertGreater(seen_min, 5)
+        self.assertEqual(len(ch._wb), ch.height + 1)
+        # فرع أطول من منتصف السلسلة ⇒ إعادة تنظيم؛ _wb يبقى متسقاً مع الخوارزمية المرجعية
+        fork_prev, fts = _hash(ch.header_at(30)), int(bp._hdr_time(ch.header_at(30)))
+        for i in range(60):
+            fts += rnd.choice([10, 600, 1300])
+            ph = ch.height_of(fork_prev)
+            if (ph + 1) % 8:
+                want = _slow_expected_min_diff(ch, fork_prev, ph, fts)
+            else:
+                want = ch._expected_bits(fork_prev, ph, fts, ch._ancestors(fork_prev, bp.MEDIAN_TIME_SPAN))
+            h = mine_header(fork_prev, want, fts, merkle=b"\x44" * 32)
+            self.assertIsNone(ch.add_header(h, NOW)[0])
+            fork_prev = _hash(h)
+        self.assertGreaterEqual(ch.stats["reorgs"], 1)
+        self.assertEqual(len(ch._wb), ch.height + 1)
+        for hh in range(1, ch.height + 1):                            # _wb مطابق لإعادة الحساب من الصفر
+            exp = bp.HeaderChain._wb_value(ch, hh, bp._hdr_bits(ch.header_at(hh)), ch._wb[hh - 1])
+            self.assertEqual(ch._wb[hh], exp)
+
+    def test_long_min_diff_run_is_fast(self):
+        net = self._net()
+        net = dataclasses.replace(net, retarget_interval=2016)
+        ch = bp.HeaderChain(net)
+        ts, prev = 1_700_000_100, ch.tip_hash
+        import time as _t
+        t0 = _t.time()
+        for i in range(1500):                                         # 1500 كتلة بصعوبة دنيا متتالية (قبل حدّ 2016)
+            ts += 1300
+            h = mine_header(prev, net.pow_limit_bits, ts)
+            self.assertIsNone(ch.add_header(h, NOW + 10_000_000)[0])
+            prev = _hash(h)
+        self.assertLess(_t.time() - t0, 3.0)

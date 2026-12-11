@@ -37,6 +37,7 @@ import os
 import random
 import struct
 import time
+from array import array
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -540,6 +541,14 @@ class HeaderChain:
         self._tip_work = block_work(_hdr_bits(net.genesis_header))
         self.stats = {"reorgs": 0, "max_reorg_depth": 0}
         self._dirty_from: Optional[int] = None     # أدنى ارتفاع تغيّر بإعادة تنظيم منذ آخر حفظ
+        # _wb[h] = bits الذي تعيده قاعدة walk-back لـtestnet عندما يكون h هو الأب: bits الكتلة إن كانت على حدّ إعادة الضبط
+        # أو بصعوبة غير دنيا، وإلا _wb[h-1]. تجعل التحقق O(1) بدل المشي حتى 2016 سلفاً (كان يبطّئ testnet ~10×).
+        self._wb = array("I", [_hdr_bits(net.genesis_header)])
+
+    def _wb_value(self, height: int, bits: int, parent_wb: int) -> int:
+        if height % self.net.retarget_interval == 0 or bits != self.net.pow_limit_bits:
+            return bits
+        return parent_wb
 
     # --- استعلامات ---------------------------------------------------------
     @property
@@ -626,6 +635,8 @@ class HeaderChain:
                 return pbits
             if new_time > _hdr_time(parent) + 2 * POW_SPACING:
                 return net.pow_limit_bits
+            if self._idx.get(parent_hash) == parent_height:       # الأب على السلسلة الرئيسة: O(1)
+                return self._wb[parent_height]
             if _hdr_bits(parent) == net.pow_limit_bits and len(anc) < interval:
                 anc = self._ancestors(parent_hash, min(interval, parent_height + 1))
             i = 0
@@ -678,6 +689,7 @@ class HeaderChain:
         new_height, work = parent_height + 1, block_work(bits)
         if parent_hash == self._tip_hash:
             self._hdr += hdr
+            self._wb.append(self._wb_value(new_height, bits, self._wb[parent_height]))
             self._idx[h] = new_height
             self._tip_hash = h
             self._tip_work += work
@@ -769,7 +781,7 @@ class HeaderChain:
             if err or status != "extended":
                 break
             added += 1
-            if progress is not None and added % 250_000 == 0:
+            if progress is not None and added % 100_000 == 0:
                 progress(added, len(body) // 80)
         return added
 
@@ -781,10 +793,13 @@ class HeaderChain:
             self._idx.pop(hsh, None)
             self._forks[hsh] = (hdr, height)
         del self._hdr[(fork_point + 1) * 80:]
+        del self._wb[fork_point + 1:]
         for hsh in path:
             hdr, _ = self._forks.pop(hsh)
             self._hdr += hdr
-            self._idx[hsh] = len(self._hdr) // 80 - 1
+            nh = len(self._hdr) // 80 - 1
+            self._wb.append(self._wb_value(nh, _hdr_bits(hdr), self._wb[-1]))
+            self._idx[hsh] = nh
         self._tip_hash = path[-1]
         self._tip_work = new_work
         lo = fork_point + 1
@@ -1194,6 +1209,7 @@ class BitcoinGateway:
         self._saver: Optional[asyncio.Task] = None
         self._save_lock = asyncio.Lock()
         self.headers_loaded = 0
+        self.headers_loading: Optional[Dict[str, int]] = None
         self.max_outbound, self.max_inbound = max(0, max_outbound), max(0, max_inbound)
         self.fixed_peers = list(peers or [])
         self.listen_host, self.listen_port = listen_host, listen_port
@@ -1252,9 +1268,11 @@ class BitcoinGateway:
         self._stop.clear()
         if self.chain is not None and self.headers_file:
             def _prog(done: int, total: int) -> None:
+                self.headers_loading = {"done": done, "total": total}
                 logger.info("headers load: %d/%d re-verified", done, total)
             self.headers_loaded = await asyncio.to_thread(self.chain.load, self.headers_file, None, _prog)
             self._saved_height = self.chain.height
+            self.headers_loading = None
             logger.info("headers loaded from disk: %d (height %d)", self.headers_loaded, self.chain.height)
             self._saver = asyncio.create_task(self._saver_loop())
         if self.listen_port is not None and self.max_inbound > 0:
@@ -1480,7 +1498,7 @@ class BitcoinGateway:
                 "stats": dict(self.stats),
                 "header_chain": None if self.chain is None else {
                     "height": self.chain.height, "tip": self.chain.tip_hash[::-1].hex(),
-                    "chainwork": f"{self.chain.chainwork:064x}", "loaded_from_disk": self.headers_loaded,
+                    "chainwork": f"{self.chain.chainwork:064x}", "loaded_from_disk": self.headers_loaded, "loading": self.headers_loading,
                     "persisted_height": self._saved_height if self.headers_file else None, **self.chain.stats},
                 "verification_level": ("header_chain+pow+merkle (no Script/UTXO; not a full validating node)"
                                        if self.chain is not None else
