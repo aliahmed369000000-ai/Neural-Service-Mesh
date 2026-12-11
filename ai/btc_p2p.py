@@ -700,6 +700,45 @@ class HeaderChain:
             return None, "reorg"
         return None, "fork"
 
+    # --- الحفظ والتحميل ----------------------------------------------------
+    _FILE_MAGIC = b"NSMHDR1\n"
+
+    def save(self, path: str) -> int:
+        """يحفظ السلسلة الرئيسة ذرّياً (ملف مؤقت ثم replace). يعيد الارتفاع المحفوظ."""
+        height = self.height
+        blob = bytes(self._hdr[80:(height + 1) * 80])
+        tmp = f"{path}.tmp{os.getpid()}"
+        d = os.path.dirname(os.path.abspath(path))
+        os.makedirs(d, exist_ok=True)
+        with open(tmp, "wb") as f:
+            f.write(self._FILE_MAGIC + self.net.name.encode() + b"\n" + blob)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return height
+
+    def load(self, path: str, now: Optional[float] = None) -> int:
+        """يحمّل ترويسات محفوظة مع إعادة تحقق كاملة من كل واحدة (لا ثقة بالملف). يتوقف عند أول ترويسة
+        غير صالحة ويُبقي البادئة الصالحة. يعيد عدد الترويسات المضافة؛ ملف غائب/تالف/لشبكة أخرى → 0."""
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return 0
+        if not data.startswith(self._FILE_MAGIC):
+            return 0
+        nl = data.find(b"\n", len(self._FILE_MAGIC))
+        if nl < 0 or data[len(self._FILE_MAGIC):nl].decode(errors="replace") != self.net.name:
+            return 0
+        body = data[nl + 1:]
+        added = 0
+        for i in range(0, len(body) - len(body) % 80, 80):
+            err, status = self.add_header(body[i:i + 80], now=now)
+            if err or status != "extended":
+                break
+            added += 1
+        return added
+
     def _reorganize(self, path: List[bytes], fork_point: int, new_work: int) -> None:
         depth = self.height - fork_point
         for height in range(fork_point + 1, self.height + 1):
@@ -1110,9 +1149,14 @@ class BitcoinGateway:
                  peers: Optional[List[str]] = None, listen_host: str = "0.0.0.0",
                  listen_port: Optional[int] = None, on_event: Optional[EventCallback] = None,
                  collect_txs: bool = True, collect_blocks: bool = True, start_height: int = 0,
-                 connect_timeout: float = 10.0, track_headers: bool = False):
+                 connect_timeout: float = 10.0, track_headers: bool = False,
+                 headers_file: Optional[str] = None):
         self.net = get_network(network)
         self.chain: Optional[HeaderChain] = HeaderChain(self.net) if track_headers else None
+        self.headers_file = headers_file if self.chain is not None else None
+        self._saved_height = 0
+        self._saver: Optional[asyncio.Task] = None
+        self.headers_loaded = 0
         self.max_outbound, self.max_inbound = max(0, max_outbound), max(0, max_inbound)
         self.fixed_peers = list(peers or [])
         self.listen_host, self.listen_port = listen_host, listen_port
@@ -1145,8 +1189,25 @@ class BitcoinGateway:
         return self.chain.height if self.chain is not None else self.start_height
 
     # --- دورة الحياة ------------------------------------------------------
+    def _persist_headers(self) -> None:
+        if self.chain is None or not self.headers_file or self.chain.height == self._saved_height:
+            return
+        try:
+            self._saved_height = self.chain.save(self.headers_file)
+        except OSError:
+            self.stats["internal_errors"] += 1
+
+    async def _saver_loop(self) -> None:
+        while not self._stop.is_set():
+            await asyncio.sleep(30)
+            self._persist_headers()
+
     async def start(self) -> None:
         self._stop.clear()
+        if self.chain is not None and self.headers_file:
+            self.headers_loaded = self.chain.load(self.headers_file)
+            self._saved_height = self.chain.height
+            self._saver = asyncio.create_task(self._saver_loop())
         if self.listen_port is not None and self.max_inbound > 0:
             self._server = await asyncio.start_server(self._accept, self.listen_host, self.listen_port)
             sock = self._server.sockets[0].getsockname()
@@ -1155,6 +1216,11 @@ class BitcoinGateway:
 
     async def stop(self) -> None:
         self._stop.set()
+        if self._saver:
+            self._saver.cancel()
+            await asyncio.gather(self._saver, return_exceptions=True)
+            self._saver = None
+        self._persist_headers()
         if self._server:
             self._server.close()
             await self._server.wait_closed()
@@ -1365,7 +1431,8 @@ class BitcoinGateway:
                 "stats": dict(self.stats),
                 "header_chain": None if self.chain is None else {
                     "height": self.chain.height, "tip": self.chain.tip_hash[::-1].hex(),
-                    "chainwork": f"{self.chain.chainwork:064x}", **self.chain.stats},
+                    "chainwork": f"{self.chain.chainwork:064x}", "loaded_from_disk": self.headers_loaded,
+                    "persisted_height": self._saved_height if self.headers_file else None, **self.chain.stats},
                 "verification_level": ("header_chain+pow+merkle (no Script/UTXO; not a full validating node)"
                                        if self.chain is not None else
                                        "structure+pow_only (not a full validating node)")}
@@ -1385,4 +1452,5 @@ def gateway_from_env(on_event: Optional[EventCallback] = None) -> BitcoinGateway
         os.getenv("NSM_BTC_NETWORK", "mainnet"),
         max_outbound=int(os.getenv("NSM_BTC_MAX_OUTBOUND", "8")),
         peers=peers, listen_port=int(listen) if listen.isdigit() else None, on_event=on_event,
-        track_headers=os.getenv("NSM_BTC_HEADERS", "").strip().lower() in {"1", "true", "yes", "on"})
+        track_headers=os.getenv("NSM_BTC_HEADERS", "").strip().lower() in {"1", "true", "yes", "on"},
+        headers_file=os.getenv("NSM_BTC_HEADERS_FILE", "").strip() or None)

@@ -721,3 +721,77 @@ class TestHeaderTrackingConfig(unittest.TestCase):
         finally:
             del os.environ["NSM_BTC_HEADERS"]
         self.assertIsNone(bp.gateway_from_env().chain)
+
+
+class TestHeaderPersistence(unittest.IsolatedAsyncioTestCase):
+    def _grow(self, ch, n, t0=1_700_000_100):
+        prev = ch.tip_hash
+        for i in range(n):
+            h = mine_header(prev, ch.net.pow_limit_bits, t0 + i * 10)
+            self.assertEqual(ch.add_header(h, NOW), (None, "extended"))
+            prev = _hash(h)
+
+    def test_roundtrip(self):
+        import os, tempfile
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        self._grow(ch, 5)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "sub", "h.bin")
+            self.assertEqual(ch.save(p), 5)
+            ch2 = bp.HeaderChain(net)
+            self.assertEqual(ch2.load(p, NOW), 5)
+            self.assertEqual((ch2.height, ch2.tip_hash, ch2.chainwork), (ch.height, ch.tip_hash, ch.chainwork))
+            self.assertEqual([f for f in os.listdir(os.path.dirname(p))], ["h.bin"])   # لا ملفات مؤقتة
+
+    def test_load_revalidates_and_rejects_bad_files(self):
+        import os, tempfile
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        self._grow(ch, 4)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "h.bin")
+            ch.save(p)
+            raw = bytearray(open(p, "rb").read())
+            body = len(raw) - 4 * 80
+            raw[body + 80 + 40] ^= 0xFF                      # إفساد ترويسة الارتفاع 2 (merkle) ⇒ PoW/ربط يفشل
+            bad = os.path.join(d, "bad.bin")
+            open(bad, "wb").write(raw)
+            self.assertEqual(bp.HeaderChain(net).load(bad, NOW), 1)   # البادئة الصالحة فقط
+            self.assertEqual(bp.HeaderChain(net).load(os.path.join(d, "none.bin"), NOW), 0)
+            junk = os.path.join(d, "junk.bin")
+            open(junk, "wb").write(b"garbage" * 100)
+            self.assertEqual(bp.HeaderChain(net).load(junk, NOW), 0)
+            other = dataclasses.replace(net, name="othernet")
+            self.assertEqual(bp.HeaderChain(other).load(p, NOW), 0)    # شبكة مختلفة
+
+    async def test_gateway_persists_on_stop_and_reloads(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "h.bin")
+            gw = bp.BitcoinGateway("regtest", max_outbound=0, track_headers=True, headers_file=p)
+            await gw.start()
+            self.assertEqual(gw.headers_loaded, 0)
+            prev, ts = gw.chain.tip_hash, 1_296_688_700
+            for i in range(3):
+                h = mine_header(prev, gw.chain.net.pow_limit_bits, ts + i * 10)
+                self.assertEqual(gw.chain.add_header(h)[1], "extended")
+                prev = _hash(h)
+            await gw.stop()
+            self.assertTrue(os.path.exists(p))
+            gw2 = bp.BitcoinGateway("regtest", max_outbound=0, track_headers=True, headers_file=p)
+            await gw2.start()
+            try:
+                self.assertEqual((gw2.headers_loaded, gw2.chain.height, gw2.chain.tip_hash), (3, 3, prev))
+                hc = gw2.status()["header_chain"]
+                self.assertEqual((hc["loaded_from_disk"], hc["persisted_height"]), (3, 3))
+            finally:
+                await gw2.stop()
+
+    def test_env_headers_file(self):
+        import os
+        os.environ["NSM_BTC_HEADERS"], os.environ["NSM_BTC_HEADERS_FILE"] = "1", "/tmp/x_nsm_h.bin"
+        try:
+            self.assertEqual(bp.gateway_from_env().headers_file, "/tmp/x_nsm_h.bin")
+        finally:
+            del os.environ["NSM_BTC_HEADERS"], os.environ["NSM_BTC_HEADERS_FILE"]
