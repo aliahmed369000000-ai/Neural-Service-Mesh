@@ -14,6 +14,7 @@ import shutil
 import sys
 import time
 import os
+from typing import List, Optional
 import json
 from pathlib import Path
 from aiohttp import web
@@ -1381,7 +1382,7 @@ async def _wait_port_ready(host: str, port: int, timeout: float = 15.0) -> bool:
     return False
 
 
-async def _start_cloudflare_tunnel(port: int, timeout: float = 20.0):
+async def _start_cloudflare_tunnel(port: int, timeout: Optional[float] = None):
     """يشغّل Cloudflare Quick Tunnel (cloudflared) محلياً ويعيد (process, public_host).
 
     بدون بطاقة/حساب/تسجيل دخول — يحتاج فقط ثنائي cloudflared مثبتاً على الجهاز:
@@ -1389,6 +1390,11 @@ async def _start_cloudflare_tunnel(port: int, timeout: float = 20.0):
     يُرجع (None, None) إن لم يوجد الثنائي أو فشل التشغيل، و(process, None) إن شُغّل
     لكن لم يظهر الرابط خلال المهلة.
     """
+    if timeout is None:                       # 20ث كانت قصيرة على Colab المثقَل (نموذج + عدة عمليات)؛ قابلة للضبط
+        try:
+            timeout = float(os.getenv("NSM_TUNNEL_TIMEOUT", "60"))
+        except ValueError:
+            timeout = 60.0
     binary = shutil.which("cloudflared")
     if not binary:
         logger.warning(
@@ -1414,6 +1420,7 @@ async def _start_cloudflare_tunnel(port: int, timeout: float = 20.0):
 
     url_pattern = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
     public_host = None
+    tail: List[str] = []                      # آخر أسطر خرج cloudflared لتشخيص الفشل
 
     async def _read_until_url():
         nonlocal public_host
@@ -1421,7 +1428,10 @@ async def _start_cloudflare_tunnel(port: int, timeout: float = 20.0):
             line = await proc.stdout.readline()
             if not line:
                 break
-            match = url_pattern.search(line.decode(errors="ignore"))
+            text = line.decode(errors="ignore")
+            tail.append(text.rstrip())
+            del tail[:-8]
+            match = url_pattern.search(text)
             if match:
                 public_host = match.group(0)
                 break
@@ -1429,7 +1439,10 @@ async def _start_cloudflare_tunnel(port: int, timeout: float = 20.0):
     try:
         await asyncio.wait_for(_read_until_url(), timeout=timeout)
     except asyncio.TimeoutError:
-        logger.warning("⚠️ لم يظهر رابط trycloudflare.com خلال المهلة — قد يحتاج وقتاً أطول")
+        logger.warning(f"⚠️ لم يظهر رابط trycloudflare.com خلال {timeout:.0f}ث — آخر خرج cloudflared: "
+                       + (" | ".join(tail) if tail else "(لا شيء؛ غالباً الاتصال الصادر محجوب أو بطيء)"))
+    if public_host is None and proc.returncode is not None:
+        logger.warning(f"⚠️ خرج cloudflared برمز {proc.returncode}: " + " | ".join(tail))
 
     if public_host:
         host_only = public_host.replace("https://", "").replace("http://", "")
