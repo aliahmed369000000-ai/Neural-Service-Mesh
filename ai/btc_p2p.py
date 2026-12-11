@@ -887,6 +887,7 @@ class PeerConnection:
         self._inv_window_start = time.monotonic()
         self._inv_window_count = 0
         self.misbehavior = 0
+        self.inflight: set = set()          # (MSG_TX|MSG_BLOCK, hash) طُلبت من هذا القرين ولم تصل بعد
 
     async def send(self, command: str, payload: bytes = b"") -> None:
         async with self._write_lock:
@@ -912,6 +913,7 @@ class PeerConnection:
         try:
             await self._handshake()
             self.gw._on_ready(self)
+            await self._announce_pending()
             if self.gw.chain is not None and self.info.get("start_height", 0) > self.gw.chain.height:
                 await self.request_headers()
             ping_task = asyncio.create_task(self._ping_loop())
@@ -937,6 +939,16 @@ class PeerConnection:
                 self.writer.close()
             except Exception:
                 pass
+            lost, self.inflight = self.inflight, set()
+            await self.gw._release_requests(self, lost)
+
+    async def _announce_pending(self) -> None:
+        """يعلن للقرين الجديد ما بُثّ محلياً ولم يسحبه أي قرين بعد (مثلاً بثّ قبل جاهزية أي اتصال)."""
+        gw = self.gw
+        items = [(MSG_TX, h) for h in gw._outbound_tx if h not in gw._served_tx] if self.relay_txs else []
+        items += [(MSG_BLOCK, h) for h in gw._outbound_blocks if h not in gw._served_block]
+        if items:
+            await self.send("inv", build_inv(items))
 
     async def _handshake(self) -> None:
         deadline = time.monotonic() + HANDSHAKE_TIMEOUT
@@ -1002,9 +1014,13 @@ class PeerConnection:
             pass
         elif command in ("addr", "addrv2"):
             gw._on_addr(payload, command)
+        elif command == "notfound":
+            gone = {(t & ~MSG_WITNESS_FLAG, h) for t, h in parse_inv(payload)} & self.inflight
+            self.inflight -= gone
+            await gw._release_requests(self, gone)
         elif command == "getaddr":
             await self.send("addr", encode_varint(0))
-        elif command in ("pong", "notfound", "reject", "feefilter", "sendcmpct",
+        elif command in ("pong", "reject", "feefilter", "sendcmpct",
                          "wtxidrelay", "sendaddrv2", "mempool", "cmpctblock", "blocktxn", "getblocktxn"):
             pass
         else:
@@ -1085,6 +1101,7 @@ class PeerConnection:
                 if gw._seen_block.add(hsh):
                     want.append((MSG_WITNESS_BLOCK, hsh))
             if want:
+                self.inflight.update((MSG_BLOCK, h) for _, h in want)
                 gw.stats["getdata_sent"] += len(want)
                 await self.send("getdata", build_inv(want))
 
@@ -1107,6 +1124,7 @@ class PeerConnection:
                 if gw._seen_block.add(h):
                     want.append((MSG_WITNESS_BLOCK, h))
         if want:
+            self.inflight.update((t & ~MSG_WITNESS_FLAG, h) for t, h in want[:MAX_INV_ITEMS])
             gw.stats["getdata_sent"] += len(want)
             await self.send("getdata", build_inv(want[:MAX_INV_ITEMS]))
 
@@ -1117,6 +1135,7 @@ class PeerConnection:
         except ParseError as exc:
             self.penalize(20, f"bad_tx:{exc}")
             return
+        self.inflight.discard((MSG_TX, tx.txid))
         why = check_tx_structure(tx)
         if why:
             gw.stats["tx_rejected"] += 1
@@ -1139,6 +1158,7 @@ class PeerConnection:
             gw.stats["block_rejected"] += 1
             self.penalize(50, why)
             return
+        self.inflight.discard((MSG_BLOCK, block.hash()))
         extra: Dict[str, Any] = {"verification": "header_pow+merkle"}
         if gw.chain is not None:
             err, _ = gw.chain.add_header(block.header)
@@ -1154,6 +1174,7 @@ class PeerConnection:
             extra = {"verification": "header_chain+pow+merkle", "height": gw.chain.height_of(block.hash()),
                      "on_best_chain": gw.chain.is_main(block.hash())}
         gw.stats["block_received"] += 1
+        gw._block_tried.pop(block.hash(), None)
         for tx in block.txs[1:]:
             gw.pool._txs.pop(tx.txid, None)
         await gw._emit("block", block.summary() | {"from": self.addr} | extra)
@@ -1241,6 +1262,7 @@ class BitcoinGateway:
         self._outbound_blocks: "OrderedDict[bytes, BtcBlock]" = OrderedDict()
         self._served_tx: Dict[bytes, set] = {}
         self._served_block: Dict[bytes, set] = {}
+        self._block_tried: Dict[bytes, set] = {}      # أقران تعذّر عليهم تسليم الكتلة (يمنع الدوران)
 
     def current_height(self) -> int:
         return self.chain.height if self.chain is not None else self.start_height
@@ -1423,6 +1445,31 @@ class BitcoinGateway:
                 await res
         except Exception:
             logger.exception("btc on_event callback failed")
+
+    async def _release_requests(self, peer: PeerConnection, items) -> None:
+        """طلبات لم يلبّها القرين (notfound أو انقطاع): تُلغى علامة «شوهد»، والكتلة تُطلب من قرين آخر."""
+        if self._stop.is_set():
+            return
+        for base, h in items:
+            if base == MSG_TX:
+                self._seen_tx.discard(h)
+                continue
+            if base != MSG_BLOCK:
+                continue
+            self._seen_block.discard(h)
+            tried = self._block_tried.setdefault(h, set())
+            tried.add(peer.addr)
+            other = next((p for p in self._ready_peers() if p.addr not in tried), None)
+            if other is None:
+                self._block_tried.pop(h, None)        # ينتظر إعلاناً جديداً
+                continue
+            self._seen_block.add(h)
+            other.inflight.add((MSG_BLOCK, h))
+            self.stats["getdata_sent"] += 1
+            try:
+                await other.send("getdata", build_inv([(MSG_WITNESS_BLOCK, h)]))
+            except (ConnectionError, OSError):
+                pass                                  # انقطاعه سيعيد تحرير الطلب
 
     # --- البث ----------------------------------------------------------------
     def _ready_peers(self) -> List[PeerConnection]:
