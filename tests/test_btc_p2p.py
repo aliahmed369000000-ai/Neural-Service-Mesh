@@ -34,13 +34,13 @@ def _coinbase(height: int = 1) -> bytes:
     return _tx_bytes(b"\x00" * 32, 0xFFFFFFFF, 50 * 100_000_000, script_sig=bytes([1, height]) + b"nsm")
 
 
-def mine_regtest_block(prev: bytes = b"\x00" * 32, extra_txs=()) -> bytes:
-    txs = [bp.parse_tx(_coinbase())] + [bp.parse_tx(t) for t in extra_txs]
+def mine_regtest_block(prev: bytes = b"\x00" * 32, extra_txs=(), ts: int = 1_700_000_000, height: int = 1) -> bytes:
+    txs = [bp.parse_tx(_coinbase(height))] + [bp.parse_tx(t) for t in extra_txs]
     root, _ = bp.merkle_root_of([t.txid for t in txs])
     bits = REGTEST.pow_limit_bits
     target = bp.bits_to_target(bits)
     for nonce in range(1_000_000):
-        hdr = struct.pack("<i32s32sIII", 1, prev, root, 1_700_000_000, bits, nonce)
+        hdr = struct.pack("<i32s32sIII", 1, prev, root, ts, bits, nonce)
         if int.from_bytes(bp.sha256d(hdr), "little") <= target:
             return hdr + bp.encode_varint(len(txs)) + b"".join(t.raw for t in txs)
     raise RuntimeError("no_nonce")
@@ -399,3 +399,325 @@ class TestLauncherEndpoints(unittest.IsolatedAsyncioTestCase):
         r = await self.client.post("/blk", json={"hex": mine_regtest_block().hex()},
                                    headers={"Authorization": "Bearer secret-test-token"})
         self.assertEqual(r.status, 200)
+
+
+# ===========================================================================
+# سلسلة الترويسات
+# ===========================================================================
+import dataclasses
+
+
+def mine_header(prev: bytes, bits: int, ts: int, *, merkle: bytes = b"\x22" * 32, start: int = 0) -> bytes:
+    target = bp.bits_to_target(bits)
+    for nonce in range(start, start + 5_000_000):
+        hdr = struct.pack("<i32s32sIII", 1, prev, merkle, ts, bits, nonce)
+        if int.from_bytes(bp.sha256d(hdr), "little") <= target:
+            return hdr
+    raise RuntimeError("no_nonce")
+
+
+def _hash(hdr: bytes) -> bytes:
+    return bp.sha256d(hdr)
+
+
+def _custom_net(genesis_bits: int = 0x207FFFFF, **kw) -> bp.NetParams:
+    gen = mine_header(b"\x00" * 32, genesis_bits, 1_700_000_000)
+    return dataclasses.replace(REGTEST, genesis_header=gen, **kw)
+
+
+NOW = 1_800_000_000.0
+
+
+class TestHeaderChain(unittest.TestCase):
+    def test_compact_roundtrip_and_known_vector(self):
+        for b in (0x1D00FFFF, 0x1D00D86A, 0x1B0404CB, 0x207FFFFF, 0x1C3FFFC0):
+            self.assertEqual(bp.target_to_bits(bp.bits_to_target(b)), b)
+        # أقصى تخفيض للصعوبة عن الحدّ: target/4 → المتجه المعروف 0x1c3fffc0
+        self.assertEqual(bp.target_to_bits(bp.bits_to_target(0x1D00FFFF) // 4), 0x1C3FFFC0)
+
+    def test_real_genesis_hashes_for_all_networks(self):
+        known = {"mainnet": GENESIS_HASH,
+                 "testnet": "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943",
+                 "regtest": "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206",
+                 "signet": "00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6"}
+        for name, want in known.items():
+            self.assertEqual(_hash(bp.NETWORKS[name].genesis_header)[::-1].hex(), want, name)
+            self.assertEqual(bp.HeaderChain(bp.NETWORKS[name]).height, 0)
+
+    def test_extend_and_reject_rules(self):
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        prev, ts = _hash(net.genesis_header), 1_700_000_100
+        for i in range(3):
+            h = mine_header(prev, net.pow_limit_bits, ts + i * 10)
+            self.assertEqual(ch.add_header(h, NOW), (None, "extended"))
+            prev = _hash(h)
+        self.assertEqual((ch.height, ch.tip_hash), (3, prev))
+        self.assertEqual(ch.add_header(ch.header_at(3), NOW), (None, "known"))
+        orphan = mine_header(b"\x77" * 32, net.pow_limit_bits, ts + 99)
+        self.assertEqual(ch.add_header(orphan, NOW)[0], "unknown_parent")
+        wrong_bits = mine_header(prev, 0x201FFFFF, ts + 99)
+        self.assertEqual(ch.add_header(wrong_bits, NOW)[0], "bad_difficulty_bits")
+        old = mine_header(prev, net.pow_limit_bits, 1_700_000_000)          # ≤ median-time-past
+        self.assertEqual(ch.add_header(old, NOW)[0], "time_too_old")
+        future = mine_header(prev, net.pow_limit_bits, int(NOW) + 3 * 3600)
+        self.assertEqual(ch.add_header(future, NOW)[0], "time_too_far_in_future")
+        bad_pow = bytearray(mine_header(prev, net.pow_limit_bits, ts + 50))
+        for n in range(256):
+            bad_pow[76] = n
+            if int.from_bytes(_hash(bytes(bad_pow)), "little") > bp.bits_to_target(net.pow_limit_bits):
+                break
+        self.assertEqual(ch.add_header(bytes(bad_pow), NOW)[0], "insufficient_pow")
+        self.assertEqual(ch.height, 3)                                       # لا شيء من المرفوض دخل
+
+    def test_retarget_every_interval(self):
+        net = _custom_net(no_retarget=False, retarget_interval=4)
+        ch = bp.HeaderChain(net)
+        prev, ts = _hash(net.genesis_header), 1_700_000_001
+        for i in range(3):                                                   # ارتفاعات 1..3 بفاصل ثانية واحدة
+            h = mine_header(prev, net.pow_limit_bits, ts + i)
+            self.assertEqual(ch.add_header(h, NOW)[1], "extended")
+            prev = _hash(h)
+        # الارتفاع 4 = حدّ إعادة الضبط: الفترة الفعلية قصيرة جداً → تُقصّ إلى 1/4 فيصير الهدف أصغر بأربع مرات
+        want = bp.target_to_bits(bp.bits_to_target(net.pow_limit_bits) * (4 * 600 // 4) // (4 * 600))
+        self.assertEqual(want, bp.target_to_bits(bp.bits_to_target(net.pow_limit_bits) // 4))
+        self.assertEqual(ch.add_header(mine_header(prev, net.pow_limit_bits, ts + 3), NOW)[0], "bad_difficulty_bits")
+        good = mine_header(prev, want, ts + 3)
+        self.assertEqual(ch.add_header(good, NOW), (None, "extended"))
+        # أبطأ بكثير → يرجع الهدف إلى الحدّ الأقصى ولا يتجاوزه
+        prev2 = _hash(good)
+        for i in range(3):
+            h = mine_header(prev2, want, ts + 100_000 * (i + 1))
+            self.assertEqual(ch.add_header(h, NOW)[1], "extended")
+            prev2 = _hash(h)
+        # الارتفاع 8: الفترة تُقصّ إلى ×4 → الهدف ×4 مع فقد دقة compact (0x201fffff×4 = 0x207ffffc، لا 0x207fffff)
+        slow_bits = bp.target_to_bits(bp.bits_to_target(want) * 4)
+        self.assertEqual(slow_bits, 0x207FFFFC)
+        self.assertEqual(ch.add_header(mine_header(prev2, net.pow_limit_bits, ts + 400_000), NOW)[0],
+                         "bad_difficulty_bits")
+        self.assertEqual(ch.add_header(mine_header(prev2, slow_bits, ts + 400_000), NOW), (None, "extended"))
+
+    def test_retarget_never_exceeds_pow_limit(self):
+        net = _custom_net(no_retarget=False, retarget_interval=4)
+        ch = bp.HeaderChain(net)
+        prev = _hash(net.genesis_header)
+        for i in range(3):
+            h = mine_header(prev, net.pow_limit_bits, 1_700_000_001 + 100_000 * i)
+            ch.add_header(h, NOW)
+            prev = _hash(h)
+        self.assertEqual(ch.add_header(mine_header(prev, net.pow_limit_bits, 1_700_400_000), NOW),
+                         (None, "extended"))
+
+    def test_testnet_min_difficulty_rule_and_walkback(self):
+        net = _custom_net(genesis_bits=0x201FFFFF, no_retarget=False, allow_min_diff=True)
+        ch = bp.HeaderChain(net)
+        g, t0 = _hash(net.genesis_header), 1_700_000_001
+        b1 = mine_header(g, 0x201FFFFF, t0)                                  # فجوة صغيرة → صعوبة الأب
+        self.assertEqual(ch.add_header(b1, NOW)[1], "extended")
+        slow_wrong = mine_header(_hash(b1), 0x201FFFFF, t0 + 1300)           # تأخّر >20د → يجب حدّ الصعوبة الدنيا
+        self.assertEqual(ch.add_header(slow_wrong, NOW)[0], "bad_difficulty_bits")
+        b2 = mine_header(_hash(b1), net.pow_limit_bits, t0 + 1300)
+        self.assertEqual(ch.add_header(b2, NOW)[1], "extended")
+        # بعد كتلة صعوبة دنيا، الكتلة السريعة تعود لآخر صعوبة «حقيقية» (walk-back) لا لصعوبة الأب
+        fast_wrong = mine_header(_hash(b2), net.pow_limit_bits, t0 + 1310)
+        self.assertEqual(ch.add_header(fast_wrong, NOW)[0], "bad_difficulty_bits")
+        fast_ok = mine_header(_hash(b2), 0x201FFFFF, t0 + 1310)
+        self.assertEqual(ch.add_header(fast_ok, NOW)[1], "extended")
+
+    def test_fork_and_reorg_by_chainwork(self):
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        g, bits = _hash(net.genesis_header), net.pow_limit_bits
+
+        def build(prev, n, salt):
+            out = []
+            for i in range(n):
+                h = mine_header(prev, bits, 1_700_000_100 + i * 10, merkle=bytes([salt]) * 32)
+                out.append(h)
+                prev = _hash(h)
+            return out
+        a, b = build(g, 3, 0xA1), build(g, 4, 0xB2)
+        for h in a:
+            self.assertEqual(ch.add_header(h, NOW)[1], "extended")
+        statuses = [ch.add_header(h, NOW)[1] for h in b]
+        self.assertEqual(statuses, ["fork", "fork", "fork", "reorg"])        # الرابع فقط يتفوق بالعمل
+        self.assertEqual((ch.height, ch.tip_hash), (4, _hash(b[-1])))
+        self.assertTrue(ch.is_main(_hash(b[0])))
+        self.assertFalse(ch.is_main(_hash(a[0])))
+        self.assertIn(_hash(a[0]), ch)                                       # الفرع القديم محفوظ
+        a4 = mine_header(_hash(a[-1]), bits, 1_700_000_200, merkle=b"\xa1" * 32)
+        self.assertEqual(ch.add_header(a4, NOW)[1], "fork")                  # تعادل في العمل: لا تبديل
+        a5 = mine_header(_hash(a4), bits, 1_700_000_210, merkle=b"\xa1" * 32)
+        self.assertEqual(ch.add_header(a5, NOW)[1], "reorg")
+
+    def test_locator_and_headers_after(self):
+        net = _custom_net()
+        ch = bp.HeaderChain(net)
+        prev, hdrs = _hash(net.genesis_header), []
+        for i in range(30):
+            h = mine_header(prev, net.pow_limit_bits, 1_700_000_100 + i * 10)
+            ch.add_header(h, NOW)
+            hdrs.append(h)
+            prev = _hash(h)
+        loc = ch.locator()
+        self.assertEqual(loc[0], ch.tip_hash)
+        self.assertEqual(loc[-1], _hash(net.genesis_header))
+        self.assertLess(len(loc), 30)                                       # يتباعد أسّياً بعد 10
+        self.assertEqual(ch.headers_after([_hash(hdrs[9])]), hdrs[10:])
+        self.assertEqual(ch.headers_after([_hash(hdrs[9])], stop=_hash(hdrs[12])), hdrs[10:13])
+        self.assertEqual(ch.headers_after([b"\x01" * 32])[0], hdrs[0])      # موضع مجهول → من بعد genesis
+        self.assertEqual(ch.headers_after([_hash(hdrs[9])], limit=2), hdrs[10:12])
+
+
+def _chain_blocks(n: int, start_prev: bytes = None, t0: int = 1_700_000_000):
+    prev = start_prev if start_prev is not None else bp.sha256d(REGTEST.genesis_header)
+    out = []
+    for i in range(n):
+        raw = mine_regtest_block(prev, ts=t0 + i * 10, height=i + 1)
+        blk = bp.parse_block(raw)
+        out.append((raw, blk))
+        prev = blk.hash()
+    return out
+
+
+class TestGatewayHeaderSync(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.peer = FakePeer()
+        await self.peer.start()
+        self.events = []
+        self.gw = bp.BitcoinGateway("regtest", max_outbound=1, peers=[f"127.0.0.1:{self.peer.port}"],
+                                    on_event=self._on_event, track_headers=True)
+        await self.gw.start()
+        await asyncio.wait_for(self.peer.ready.wait(), 5)
+        await self.peer.expect("getheaders")          # الطلب الأول بعد المصافحة (start_height=7 > 0)
+
+    async def asyncTearDown(self):
+        await self.gw.stop()
+        await self.peer.stop()
+
+    async def _on_event(self, kind, data):
+        self.events.append((kind, data))
+
+    async def _wait(self, cond, what):
+        for _ in range(100):
+            if cond():
+                return
+            await asyncio.sleep(0.05)
+        self.fail(what)
+
+    def _event(self, kind):
+        return next((d for k, d in self.events if k == kind), None)
+
+    def _headers_msg(self, hdrs):
+        return bp.encode_varint(len(hdrs)) + b"".join(h + b"\x00" for h in hdrs)
+
+    async def test_locator_in_first_getheaders_is_genesis(self):
+        gw2 = bp.BitcoinGateway("regtest", track_headers=True)
+        self.assertEqual(gw2.chain.locator(), [bp.sha256d(REGTEST.genesis_header)])
+
+    async def test_headers_extend_chain_emit_tip_and_request_blocks(self):
+        blocks = _chain_blocks(3)
+        await self.peer.send("headers", self._headers_msg([b.header for _, b in blocks]))
+        await self._wait(lambda: self._event("tip"), "no tip event")
+        tip = self._event("tip")
+        self.assertEqual((tip["height"], tip["hash"]), (3, blocks[-1][1].hash_hex()))
+        self.assertEqual(self.gw.chain.height, 3)
+        gd = bp.parse_inv(await self.peer.expect("getdata"))
+        self.assertEqual(gd, [(bp.MSG_WITNESS_BLOCK, b.hash()) for _, b in blocks])
+        st = self.gw.status()
+        self.assertEqual(st["header_chain"]["height"], 3)
+        self.assertEqual(st["stats"]["headers_received"], 3)
+        # الإصدار التالي من version يعلن ارتفاع سلسلتنا لا الصفر
+        self.assertEqual(self.gw.current_height(), 3)
+
+    async def test_block_connected_to_known_header_reports_height(self):
+        blocks = _chain_blocks(2)
+        await self.peer.send("headers", self._headers_msg([b.header for _, b in blocks]))
+        await self._wait(lambda: self.gw.chain.height == 2, "headers not applied")
+        await self.peer.send("block", blocks[0][0])
+        await self._wait(lambda: self._event("block"), "no block event")
+        ev = self._event("block")
+        self.assertEqual((ev["height"], ev["on_best_chain"]), (1, True))
+        self.assertEqual(ev["verification"], "header_chain+pow+merkle")
+
+    async def test_orphan_block_is_not_accepted_and_requests_headers(self):
+        raw = mine_regtest_block(b"\x66" * 32, ts=1_700_000_500, height=9)
+        await self.peer.send("block", raw)
+        await self.peer.expect("getheaders")
+        self.assertEqual(self.gw.stats["block_orphans"], 1)
+        self.assertEqual(self.gw.stats["block_received"], 0)
+        self.assertIsNone(self._event("block"))
+        self.assertEqual(self.gw.status()["peers_ready"], 1)                # ليست مخالفة: القرين باقٍ
+
+    async def test_header_with_wrong_difficulty_bans_peer(self):
+        prev = bp.sha256d(REGTEST.genesis_header)
+        bad = mine_header(prev, 0x201FFFFF, 1_700_000_100)                  # regtest: الصعوبة ثابتة = 0x207fffff
+        await self.peer.send("headers", self._headers_msg([bad]))
+        await self._wait(lambda: self.gw.stats["headers_rejected"] == 1, "not rejected")
+        await self._wait(lambda: self.gw.status()["peers_ready"] == 0, "peer not dropped")
+        self.assertEqual(self.gw.chain.height, 0)
+
+    async def test_unknown_parent_headers_ask_for_more_without_ban(self):
+        far = mine_header(b"\x55" * 32, REGTEST.pow_limit_bits, 1_700_000_100)
+        await self.peer.send("headers", self._headers_msg([far]))
+        await self.peer.expect("getheaders")
+        self.assertEqual(self.gw.stats["headers_orphan"], 1)
+        self.assertEqual(self.gw.status()["peers_ready"], 1)
+
+    async def test_full_batch_triggers_follow_up_getheaders(self):
+        # دفعة من 2000 ترويسة صحيحة تعني أن هناك المزيد؛ نختبر المنطق بدفعة أصغر عبر الحدّ المحاكى
+        old = bp.MAX_HEADERS
+        bp.MAX_HEADERS = 3
+        try:
+            blocks = _chain_blocks(3)
+            await self.peer.send("headers", self._headers_msg([b.header for _, b in blocks]))
+            await self.peer.expect("getheaders")
+            self.assertEqual(self.gw.chain.height, 3)
+            self.assertIsNone(self._event("tip"))                           # أثناء المزامنة الكثيفة لا نغرق بأحداث
+        finally:
+            bp.MAX_HEADERS = old
+
+    async def test_serves_getheaders_from_our_chain(self):
+        blocks = _chain_blocks(3)
+        await self.peer.send("headers", self._headers_msg([b.header for _, b in blocks]))
+        await self._wait(lambda: self.gw.chain.height == 3, "headers not applied")
+        locator = bp.sha256d(REGTEST.genesis_header)
+        await self.peer.send("getheaders", struct.pack("<I", bp.PROTOCOL_VERSION) + bp.encode_varint(1)
+                             + locator + b"\x00" * 32)
+        payload = await self.peer.expect("headers")
+        r = bp.Reader(payload)
+        got = []
+        for _ in range(r.count(2000)):
+            got.append(r.read(80))
+            r.varint()
+        self.assertEqual(got, [b.header for _, b in blocks])
+        self.assertEqual(self.gw.stats["headers_served"], 3)
+
+    async def test_submit_block_requires_known_parent_and_valid_chain_rules(self):
+        orphan = mine_regtest_block(b"\x44" * 32, ts=1_700_000_100, height=5)
+        rep = await self.gw.submit_block(orphan.hex())
+        self.assertFalse(rep["ok"])
+        self.assertIn("unknown_parent", rep["error"])
+        (raw, blk), = _chain_blocks(1)
+        rep = await self.gw.submit_block(raw.hex())
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual((rep["chain_height"], rep["chain_status"]), (1, "extended"))
+        self.assertEqual(self.gw.chain.tip_hash, blk.hash())
+
+
+class TestHeaderTrackingConfig(unittest.TestCase):
+    def test_chain_is_opt_in(self):
+        self.assertIsNone(bp.BitcoinGateway("regtest").chain)
+        self.assertIsNotNone(bp.BitcoinGateway("regtest", track_headers=True).chain)
+        st = bp.BitcoinGateway("regtest").status()
+        self.assertIsNone(st["header_chain"])
+        self.assertIn("structure+pow_only", st["verification_level"])
+
+    def test_env_flag(self):
+        import os
+        os.environ["NSM_BTC_HEADERS"] = "1"
+        try:
+            self.assertIsNotNone(bp.gateway_from_env().chain)
+        finally:
+            del os.environ["NSM_BTC_HEADERS"]
+        self.assertIsNone(bp.gateway_from_env().chain)

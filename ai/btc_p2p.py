@@ -19,6 +19,13 @@ ai/btc_p2p.py — بوابة اتصال حقيقية بشبكة Bitcoin P2P (ا�
   • الكتلة التي تُبثّ على mainnet يجب أن تحمل PoW حقيقياً بصعوبة الشبكة الفعلية؛ لا تقبلها الشبكة غير ذلك،
     ولا تُحاول هذه الوحدة أي تعدين (تعدين NSM الداخلي في ai/pow_chain.py سلسلة خاصة منفصلة).
   • لا مفاتيح ولا محفظة ولا توقيع.
+سلسلة الترويسات (اختيارية: track_headers=True أو NSM_BTC_HEADERS=1):
+  • مزامنة ترويسات headers-first من الأقران، مع تحقق كامل لكل ترويسة: ربط بالأب، الصعوبة المتوقعة بالضبط
+    (إعادة ضبط كل 2016 كتلة، وقاعدة الـ20 دقيقة على testnet، وثبات regtest)، PoW، median-time-past، حدّ المستقبل.
+  • اختيار أفضل سلسلة بالعمل المتراكم (chainwork) مع تفرّعات وإعادة تنظيم؛ تخدم getheaders لأقرانها.
+  • الكتل المستقبَلة/المبثوثة يجب أن ترتبط بترويسة معروفة بصعوبة صحيحة (لا كتل يتيمة ولا بصعوبة مزيّفة).
+  • الكلفة: ≈233 بايت/ترويسة (مقيسة على 200 ألف ترويسة) أي ≈217MB لسلسلة mainnet الكاملة بالاستكمال؛ لذلك هي معطّلة افتراضياً.
+  • signet: تُتحقق الصعوبة وPoW لكن توقيع تحدّي signet لا يُتحقق منه.
 الافتراضي في node_launcher: معطّلة؛ تُفعَّل صراحةً بـ --btc-p2p أو NSM_BTC_P2P=1.
 """
 from __future__ import annotations
@@ -69,6 +76,17 @@ class NetParams:
     seeds: Tuple[str, ...]
     pow_limit_bits: int
     min_difficulty: float     # حدّ أدنى لصعوبة الكتل المقبولة (يمنع كتلاً رخيصة مزيّفة على mainnet)
+    genesis_header: bytes = b""
+    no_retarget: bool = False        # regtest: الصعوبة ثابتة
+    allow_min_diff: bool = False     # testnet: قاعدة «كتلة بصعوبة دنيا إن تأخرت أكثر من 20 دقيقة»
+    retarget_interval: int = 2016
+
+
+_GENESIS_MERKLE = bytes.fromhex("3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a")
+
+
+def _genesis_header(timestamp: int, bits: int, nonce: int) -> bytes:
+    return struct.pack("<i32s32sIII", 1, b"\x00" * 32, _GENESIS_MERKLE, timestamp, bits, nonce)
 
 
 NETWORKS: Dict[str, NetParams] = {
@@ -76,16 +94,17 @@ NETWORKS: Dict[str, NetParams] = {
         "mainnet", bytes.fromhex("f9beb4d9"), 8333,
         ("seed.bitcoin.sipa.be", "dnsseed.bluematt.me", "seed.bitcoin.jonasschnelli.ch",
          "seed.btc.petertodd.net", "seed.bitcoin.sprovoost.nl", "dnsseed.emzy.de", "seed.bitcoin.wiz.biz"),
-        0x1D00FFFF, 1e12),
+        0x1D00FFFF, 1e12, _genesis_header(1231006505, 0x1D00FFFF, 2083236893)),
     "testnet": NetParams(
         "testnet", bytes.fromhex("0b110907"), 18333,
         ("testnet-seed.bitcoin.jonasschnelli.ch", "seed.tbtc.petertodd.net", "testnet-seed.bluematt.me"),
-        0x1D00FFFF, 0.0),
+        0x1D00FFFF, 0.0, _genesis_header(1296688602, 0x1D00FFFF, 414098458), allow_min_diff=True),
     "signet": NetParams(
         "signet", bytes.fromhex("0a03cf40"), 38333,
-        ("seed.signet.bitcoin.sprovoost.nl",), 0x1E0377AE, 0.0),
+        ("seed.signet.bitcoin.sprovoost.nl",), 0x1E0377AE, 0.0, _genesis_header(1598918400, 0x1E0377AE, 52613770)),
     "regtest": NetParams(
-        "regtest", bytes.fromhex("fabfb5da"), 18444, (), 0x207FFFFF, 0.0),
+        "regtest", bytes.fromhex("fabfb5da"), 18444, (), 0x207FFFFF, 0.0,
+        _genesis_header(1296688602, 0x207FFFFF, 2), no_retarget=True),
 }
 
 
@@ -475,6 +494,231 @@ def check_block(block: BtcBlock, net: NetParams, now: Optional[float] = None) ->
 
 
 # ---------------------------------------------------------------------------
+# سلسلة الترويسات
+# ---------------------------------------------------------------------------
+POW_SPACING = 600
+MEDIAN_TIME_SPAN = 11
+MAX_FORK_HEADERS = 5_000
+_ZERO32 = b"\x00" * 32
+
+
+def target_to_bits(target: int) -> int:
+    """ترميز compact مطابق لـ Bitcoin Core (GetCompact)."""
+    if target <= 0:
+        return 0
+    size = (target.bit_length() + 7) // 8
+    compact = target << (8 * (3 - size)) if size <= 3 else target >> (8 * (size - 3))
+    if compact & 0x00800000:
+        compact >>= 8
+        size += 1
+    return compact | (size << 24)
+
+
+def block_work(bits: int) -> int:
+    return (1 << 256) // (bits_to_target(bits) + 1)
+
+
+def _hdr_time(h: bytes) -> int:
+    return struct.unpack_from("<I", h, 68)[0]
+
+
+def _hdr_bits(h: bytes) -> int:
+    return struct.unpack_from("<I", h, 72)[0]
+
+
+class HeaderChain:
+    """سلسلة ترويسات بأفضل عمل متراكم. السلسلة الرئيسة في bytearray مضغوط (80 بايت/ارتفاع)؛ التفرّعات في قاموس صغير."""
+
+    def __init__(self, net: NetParams):
+        if len(net.genesis_header) != 80:
+            raise ValueError("no_genesis_header")
+        self.net = net
+        self._hdr = bytearray(net.genesis_header)
+        self._tip_hash = sha256d(net.genesis_header)
+        self._idx: Dict[bytes, int] = {self._tip_hash: 0}
+        self._forks: "OrderedDict[bytes, Tuple[bytes, int]]" = OrderedDict()
+        self._tip_work = block_work(_hdr_bits(net.genesis_header))
+        self.stats = {"reorgs": 0, "max_reorg_depth": 0}
+
+    # --- استعلامات ---------------------------------------------------------
+    @property
+    def height(self) -> int:
+        return len(self._hdr) // 80 - 1
+
+    @property
+    def tip_hash(self) -> bytes:
+        return self._tip_hash
+
+    @property
+    def chainwork(self) -> int:
+        return self._tip_work
+
+    def header_at(self, height: int) -> bytes:
+        return bytes(self._hdr[height * 80:height * 80 + 80])
+
+    def __contains__(self, h: bytes) -> bool:
+        return h in self._idx or h in self._forks
+
+    def is_main(self, h: bytes) -> bool:
+        return h in self._idx
+
+    def height_of(self, h: bytes) -> Optional[int]:
+        if h in self._idx:
+            return self._idx[h]
+        f = self._forks.get(h)
+        return f[1] if f else None
+
+    def locator(self) -> List[bytes]:
+        out: List[bytes] = []
+        step, h = 1, self.height
+        while h > 0:
+            out.append(sha256d(self.header_at(h)))
+            if len(out) >= 10:
+                step *= 2
+            h -= step
+        out.append(sha256d(self.header_at(0)))
+        return out
+
+    def headers_after(self, locator: List[bytes], stop: bytes = _ZERO32, limit: int = MAX_HEADERS) -> List[bytes]:
+        start = 1
+        for hsh in locator[:101]:
+            hh = self._idx.get(hsh)
+            if hh is not None:
+                start = hh + 1
+                break
+        out: List[bytes] = []
+        for i in range(start, min(self.height + 1, start + limit)):
+            hdr = self.header_at(i)
+            out.append(hdr)
+            if stop != _ZERO32 and sha256d(hdr) == stop:
+                break
+        return out
+
+    # --- داخلي -------------------------------------------------------------
+    def _ancestors(self, start_hash: bytes, count: int) -> List[bytes]:
+        """الترويسة start_hash وأسلافها (الأحدث أولاً) حتى count، عبر التفرّعات ثم السلسلة الرئيسة."""
+        out: List[bytes] = []
+        cur = start_hash
+        while len(out) < count:
+            if cur in self._idx:
+                h = self._idx[cur]
+                lo = max(0, h - (count - len(out)) + 1)
+                out.extend(self.header_at(i) for i in range(h, lo - 1, -1))
+                break
+            f = self._forks.get(cur)
+            if f is None:
+                break
+            out.append(f[0])
+            cur = f[0][4:36]
+        return out
+
+    def _expected_bits(self, parent_hash: bytes, parent_height: int, new_time: int,
+                       anc: List[bytes]) -> int:
+        net = self.net
+        parent = anc[0]
+        pbits = _hdr_bits(parent)
+        if net.no_retarget:
+            return pbits
+        interval = net.retarget_interval
+        if (parent_height + 1) % interval:
+            if not net.allow_min_diff:
+                return pbits
+            if new_time > _hdr_time(parent) + 2 * POW_SPACING:
+                return net.pow_limit_bits
+            if _hdr_bits(parent) == net.pow_limit_bits and len(anc) < interval:
+                anc = self._ancestors(parent_hash, min(interval, parent_height + 1))
+            i = 0
+            while ((parent_height - i) % interval != 0 and _hdr_bits(anc[i]) == net.pow_limit_bits
+                   and i + 1 < len(anc)):
+                i += 1
+            return _hdr_bits(anc[i])
+        full = self._ancestors(parent_hash, interval)
+        if len(full) < interval:
+            raise ValueError("insufficient_ancestors")
+        timespan = _hdr_time(parent) - _hdr_time(full[-1])
+        target_span = interval * POW_SPACING
+        timespan = max(target_span // 4, min(target_span * 4, timespan))
+        new_target = bits_to_target(pbits) * timespan // target_span
+        return target_to_bits(min(new_target, bits_to_target(net.pow_limit_bits)))
+
+    def _work_between(self, lo_exclusive: int, hi_inclusive: int) -> int:
+        return sum(block_work(_hdr_bits(self.header_at(i))) for i in range(lo_exclusive + 1, hi_inclusive + 1))
+
+    # --- الإضافة -----------------------------------------------------------
+    def add_header(self, hdr: bytes, now: Optional[float] = None) -> Tuple[Optional[str], str]:
+        """يعيد (خطأ|None، الحالة): known / extended / fork / reorg. «unknown_parent» ليس انتهاكاً بل نقص سلف."""
+        if len(hdr) != 80:
+            return "bad_header_size", ""
+        h = sha256d(hdr)
+        if h in self._idx or h in self._forks:
+            return None, "known"
+        parent_hash = hdr[4:36]
+        parent_height = self.height_of(parent_hash)
+        if parent_height is None:
+            return "unknown_parent", ""
+        anc = self._ancestors(parent_hash, MEDIAN_TIME_SPAN)
+        bits, t = _hdr_bits(hdr), _hdr_time(hdr)
+        try:
+            expected = self._expected_bits(parent_hash, parent_height, t, anc)
+            target = bits_to_target(bits)
+        except ValueError:
+            return "bad_bits", ""
+        if bits != expected:
+            return "bad_difficulty_bits", ""
+        if target <= 0 or target > bits_to_target(self.net.pow_limit_bits):
+            return "target_above_pow_limit", ""
+        if int.from_bytes(h, "little") > target:
+            return "insufficient_pow", ""
+        times = sorted(_hdr_time(a) for a in anc)
+        if t <= times[len(times) // 2]:
+            return "time_too_old", ""
+        if t > (now if now is not None else time.time()) + MAX_FUTURE_BLOCK_TIME:
+            return "time_too_far_in_future", ""
+        new_height, work = parent_height + 1, block_work(bits)
+        if parent_hash == self._tip_hash:
+            self._hdr += hdr
+            self._idx[h] = new_height
+            self._tip_hash = h
+            self._tip_work += work
+            return None, "extended"
+        self._forks[h] = (hdr, new_height)
+        while len(self._forks) > MAX_FORK_HEADERS:
+            self._forks.popitem(last=False)
+        path, cur, fork_work = [h], parent_hash, work
+        while cur not in self._idx:
+            f = self._forks.get(cur)
+            if f is None:                      # سلف فرع قُصّ من الذاكرة
+                self._forks.pop(h, None)
+                return "unknown_parent", ""
+            path.append(cur)
+            fork_work += block_work(_hdr_bits(f[0]))
+            cur = f[0][4:36]
+        fork_point = self._idx[cur]
+        total = self._tip_work - self._work_between(fork_point, self.height) + fork_work
+        if total > self._tip_work:
+            self._reorganize(list(reversed(path)), fork_point, total)
+            return None, "reorg"
+        return None, "fork"
+
+    def _reorganize(self, path: List[bytes], fork_point: int, new_work: int) -> None:
+        depth = self.height - fork_point
+        for height in range(fork_point + 1, self.height + 1):
+            hdr = self.header_at(height)
+            hsh = sha256d(hdr)
+            self._idx.pop(hsh, None)
+            self._forks[hsh] = (hdr, height)
+        del self._hdr[(fork_point + 1) * 80:]
+        for hsh in path:
+            hdr, _ = self._forks.pop(hsh)
+            self._hdr += hdr
+            self._idx[hsh] = len(self._hdr) // 80 - 1
+        self._tip_hash = path[-1]
+        self._tip_work = new_work
+        self.stats["reorgs"] += 1
+        self.stats["max_reorg_depth"] = max(self.stats["max_reorg_depth"], depth)
+
+
+# ---------------------------------------------------------------------------
 # مخزن المعاملات الخفيف
 # ---------------------------------------------------------------------------
 class TxPool:
@@ -575,6 +819,8 @@ class PeerConnection:
         try:
             await self._handshake()
             self.gw._on_ready(self)
+            if self.gw.chain is not None and self.info.get("start_height", 0) > self.gw.chain.height:
+                await self.request_headers()
             ping_task = asyncio.create_task(self._ping_loop())
             try:
                 while True:
@@ -632,7 +878,7 @@ class PeerConnection:
         nonce = random.getrandbits(64)
         self.gw._my_nonces.add(nonce)
         host, port = self.addr.rsplit(":", 1)
-        await self.send("version", build_version(nonce=nonce, start_height=self.gw.start_height,
+        await self.send("version", build_version(nonce=nonce, start_height=self.gw.current_height(),
                                                  peer_ip=host if host.count(".") == 3 else "0.0.0.0",
                                                  peer_port=int(port) if port.isdigit() else 0))
 
@@ -656,18 +902,98 @@ class PeerConnection:
         elif command == "getdata":
             await self._on_getdata(parse_inv(payload))
         elif command == "getheaders":
-            await self.send("headers", encode_varint(0))      # لا نخدم سلسلة ترويسات
+            await self._on_getheaders(payload)
+        elif command == "headers":
+            await self._on_headers(payload)
         elif command == "getblocks":
             pass
         elif command in ("addr", "addrv2"):
             gw._on_addr(payload, command)
         elif command == "getaddr":
             await self.send("addr", encode_varint(0))
-        elif command in ("pong", "notfound", "reject", "headers", "feefilter", "sendcmpct",
+        elif command in ("pong", "notfound", "reject", "feefilter", "sendcmpct",
                          "wtxidrelay", "sendaddrv2", "mempool", "cmpctblock", "blocktxn", "getblocktxn"):
             pass
         else:
             gw.stats["ignored_messages"] += 1
+
+    async def request_headers(self) -> None:
+        chain = self.gw.chain
+        if chain is None:
+            return
+        loc = chain.locator()
+        self.gw.stats["getheaders_sent"] += 1
+        await self.send("getheaders", struct.pack("<I", PROTOCOL_VERSION) + encode_varint(len(loc))
+                        + b"".join(loc) + _ZERO32)
+
+    async def _on_getheaders(self, payload: bytes) -> None:
+        gw = self.gw
+        if gw.chain is None:
+            await self.send("headers", encode_varint(0))
+            return
+        try:
+            r = Reader(payload)
+            r.u32()
+            loc = [r.read(32) for _ in range(r.count(101))]
+            stop = r.read(32)
+        except ParseError:
+            self.penalize(20, "bad_getheaders")
+            return
+        hdrs = gw.chain.headers_after(loc, stop)
+        gw.stats["headers_served"] += len(hdrs)
+        await self.send("headers", encode_varint(len(hdrs)) + b"".join(h + b"\x00" for h in hdrs))
+
+    async def _on_headers(self, payload: bytes) -> None:
+        gw = self.gw
+        chain = gw.chain
+        if chain is None:
+            return
+        try:
+            r = Reader(payload)
+            n = r.count(MAX_HEADERS)
+            items = []
+            for _ in range(n):
+                items.append(r.read(80))
+                if r.varint() != 0:
+                    raise ParseError("headers_with_txs")
+            if r.remaining():
+                raise ParseError("trailing_bytes")
+        except ParseError as exc:
+            self.penalize(30, f"bad_headers:{exc}")
+            return
+        if not items:
+            return
+        tip_before, added = chain.tip_hash, []
+        for hdr in items:
+            err, status = chain.add_header(hdr)
+            if err == "unknown_parent":
+                gw.stats["headers_orphan"] += 1
+                self.penalize(5, "orphan_headers")
+                if not added:
+                    await self.request_headers()
+                break
+            if err:
+                gw.stats["headers_rejected"] += 1
+                self.penalize(100, f"bad_header:{err}")
+            if status != "known":
+                added.append(hdr)
+        gw.stats["headers_received"] += len(added)
+        if n >= MAX_HEADERS and added:
+            await self.request_headers()                       # دفعة كاملة: ما زال هناك المزيد
+            return
+        if chain.tip_hash != tip_before:
+            await gw._emit("tip", {"height": chain.height, "hash": chain.tip_hash[::-1].hex(),
+                                   "chainwork": f"{chain.chainwork:064x}", "from": self.addr,
+                                   "verification": "header_chain"})
+        if gw.collect_blocks and 0 < len(added) <= 8:           # إعلان كتل جديدة قرب القمة: اطلب الكتل نفسها
+            want = []
+            for hdr in added:
+                hsh = sha256d(hdr)
+                if gw._seen_block.add(hsh):
+                    want.append((MSG_WITNESS_BLOCK, hsh))
+            if want:
+                gw.stats["getdata_sent"] += len(want)
+                await self.send("getdata", build_inv(want))
 
     async def _on_inv(self, items: List[Tuple[int, bytes]]) -> None:
         gw = self.gw
@@ -720,10 +1046,23 @@ class PeerConnection:
             gw.stats["block_rejected"] += 1
             self.penalize(50, why)
             return
+        extra: Dict[str, Any] = {"verification": "header_pow+merkle"}
+        if gw.chain is not None:
+            err, _ = gw.chain.add_header(block.header)
+            if err == "unknown_parent":
+                gw.stats["block_orphans"] += 1             # لا نعرف سلفها بعد: ليست مخالفة؛ اطلب الترويسات الناقصة
+                await self.request_headers()
+                return
+            if err:
+                gw.stats["block_rejected"] += 1
+                self.penalize(50, f"header_chain:{err}")
+                return
+            extra = {"verification": "header_chain+pow+merkle", "height": gw.chain.height_of(block.hash()),
+                     "on_best_chain": gw.chain.is_main(block.hash())}
         gw.stats["block_received"] += 1
         for tx in block.txs[1:]:
             gw.pool._txs.pop(tx.txid, None)
-        await gw._emit("block", block.summary() | {"from": self.addr, "verification": "header_pow+merkle"})
+        await gw._emit("block", block.summary() | {"from": self.addr} | extra)
 
     async def _on_getdata(self, items: List[Tuple[int, bytes]]) -> None:
         gw = self.gw
@@ -771,8 +1110,9 @@ class BitcoinGateway:
                  peers: Optional[List[str]] = None, listen_host: str = "0.0.0.0",
                  listen_port: Optional[int] = None, on_event: Optional[EventCallback] = None,
                  collect_txs: bool = True, collect_blocks: bool = True, start_height: int = 0,
-                 connect_timeout: float = 10.0):
+                 connect_timeout: float = 10.0, track_headers: bool = False):
         self.net = get_network(network)
+        self.chain: Optional[HeaderChain] = HeaderChain(self.net) if track_headers else None
         self.max_outbound, self.max_inbound = max(0, max_outbound), max(0, max_inbound)
         self.fixed_peers = list(peers or [])
         self.listen_host, self.listen_port = listen_host, listen_port
@@ -785,7 +1125,8 @@ class BitcoinGateway:
             "connections_out", "connections_in", "connect_failures", "protocol_errors", "internal_errors",
             "tx_received", "tx_rejected", "block_received", "block_rejected", "getdata_sent",
             "tx_served", "blocks_served", "tx_broadcast", "blocks_submitted", "ignored_messages",
-            "addr_learned")}
+            "addr_learned", "getheaders_sent", "headers_received", "headers_rejected", "headers_orphan",
+            "headers_served", "block_orphans")}
         self._peers: Dict[str, PeerConnection] = {}
         self._known_addrs: List[Tuple[str, int]] = []
         self._banned: Dict[str, float] = {}
@@ -799,6 +1140,9 @@ class BitcoinGateway:
         self._outbound_blocks: "OrderedDict[bytes, BtcBlock]" = OrderedDict()
         self._served_tx: Dict[bytes, set] = {}
         self._served_block: Dict[bytes, set] = {}
+
+    def current_height(self) -> int:
+        return self.chain.height if self.chain is not None else self.start_height
 
     # --- دورة الحياة ------------------------------------------------------
     async def start(self) -> None:
@@ -976,6 +1320,12 @@ class BitcoinGateway:
         why = check_block(block, self.net)
         if why:
             return {"ok": False, "error": f"invalid_block:{why}", "hash": block.hash_hex()}
+        chain_info: Dict[str, Any] = {}
+        if self.chain is not None:
+            err, status = self.chain.add_header(block.header)
+            if err:
+                return {"ok": False, "error": f"invalid_block:{err}", "hash": block.hash_hex()}
+            chain_info = {"chain_status": status, "chain_height": self.chain.height_of(block.hash())}
         h = block.hash()
         self._outbound_blocks[h] = block
         while len(self._outbound_blocks) > 8:
@@ -994,7 +1344,7 @@ class BitcoinGateway:
             except Exception:
                 continue
         self.stats["blocks_submitted"] += 1
-        return {"ok": True, "hash": block.hash_hex(), "announced_to": sent, "ready_peers": len(peers),
+        return {"ok": True, "hash": block.hash_hex(), "announced_to": sent, "ready_peers": len(peers), **chain_info,
                 "note": "announced_not_accepted; a peer must fetch it and fully validate (real PoW at network difficulty)"}
 
     @staticmethod
@@ -1013,7 +1363,12 @@ class BitcoinGateway:
                 "served_tx": {h[::-1].hex(): len(v) for h, v in self._served_tx.items()},
                 "served_blocks": {h[::-1].hex(): len(v) for h, v in self._served_block.items()},
                 "stats": dict(self.stats),
-                "verification_level": "structure+pow_only (not a full validating node)"}
+                "header_chain": None if self.chain is None else {
+                    "height": self.chain.height, "tip": self.chain.tip_hash[::-1].hex(),
+                    "chainwork": f"{self.chain.chainwork:064x}", **self.chain.stats},
+                "verification_level": ("header_chain+pow+merkle (no Script/UTXO; not a full validating node)"
+                                       if self.chain is not None else
+                                       "structure+pow_only (not a full validating node)")}
 
 
 def btc_p2p_enabled(cli_override: Optional[bool] = None, env_value: Optional[str] = None) -> bool:
@@ -1029,4 +1384,5 @@ def gateway_from_env(on_event: Optional[EventCallback] = None) -> BitcoinGateway
     return BitcoinGateway(
         os.getenv("NSM_BTC_NETWORK", "mainnet"),
         max_outbound=int(os.getenv("NSM_BTC_MAX_OUTBOUND", "8")),
-        peers=peers, listen_port=int(listen) if listen.isdigit() else None, on_event=on_event)
+        peers=peers, listen_port=int(listen) if listen.isdigit() else None, on_event=on_event,
+        track_headers=os.getenv("NSM_BTC_HEADERS", "").strip().lower() in {"1", "true", "yes", "on"})
