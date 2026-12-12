@@ -22,51 +22,55 @@ def render_qarar():
     )
 
     with st.form("qarar_form"):
-        st.markdown("**1) التبيّن — هل المعلومة صحيحة؟**")
-        prior = st.slider("احتمالك المبدئي أنها صحيحة", 0.01, 0.99, 0.2, key="qr_prior")
-        n = int(st.number_input("عدد الأدلة المستقلة", 0, 10, 2, key="qr_n"))
-        lrs = [
-            st.select_slider(
-                f"قوة الدليل {i + 1}", [1, 1.5, 2, 5, 10], 2, key=f"qr_l{i}",
-                help="1 لا يفيد · 2 ضعيف · 5 قوي · 10 قوي جداً. تكرار الخبر من مصدر واحد ليس دليلاً مستقلاً.",
-            )
-            for i in range(n)
-        ]
-        st.markdown("**2) الوسع**")
-        req = st.number_input("المطلوب (مال أو ساعات)", 0.0, value=1000.0, key="qr_req")
-        cap = st.number_input("طاقتك المتاحة بالوحدة نفسها", 0.01, value=2000.0, key="qr_cap")
-        st.markdown("**3) القوام**")
-        inc = st.number_input("متوسط دخلك الشهري", 0.01, value=1500.0, key="qr_inc")
-        sp = st.number_input("إنفاقك الشهري", 0.0, value=1000.0, key="qr_sp")
-        res = st.number_input("مدخراتك", 0.0, value=3000.0, key="qr_res")
-        loss = st.number_input("أسوأ خسارة محتملة من القرار", 0.0, value=1000.0, key="qr_loss")
-        st.markdown("**4) الشورى**")
-        m = int(st.number_input("عدد المستشارين", 0, 6, 0, key="qr_m"))
-        adv = []
-        for i in range(m):
-            a = st.radio(f"رأي المستشار {i + 1}", ["موافق", "معارض"], horizontal=True, key=f"qr_a{i}")
-            ind = st.slider(f"استقلاله {i + 1}", 0.0, 1.0, 0.7, key=f"qr_i{i}")
-            adv.append((1 if a == "موافق" else -1, ind))
-        st.markdown("**5) النفع والضرر** (بنية المقارنة في البقرة 219 فقط)")
-        use_bh = st.checkbox("أدخل النفع والضرر", key="qr_ubh")
-        ben = st.number_input("النفع المتوقع", 0.0, value=0.0, key="qr_ben")
-        harm = st.number_input("الضرر المتوقع", 0.0, value=0.0, key="qr_harm")
-        st.markdown("**6) تبادل الأدوار** (النساء 135)")
-        sw = st.radio("لو كنت الطرف الآخر أتقبل الحكم نفسه؟", ["لم أحدد", "نعم", "لا", "غير متأكد"],
-                      horizontal=True, key="qr_sw")
-        st.markdown("**7) ثبات المعيار** (المطففين)")
-        use_std = st.checkbox("أدخل المعيارين", key="qr_ustd")
-        so = st.number_input("ما تطلبه لنفسك", 0.0, value=0.0, key="qr_so")
-        sg = st.number_input("ما تقدمه لغيرك", 0.0, value=0.0, key="qr_sg")
-        st.markdown("**8) التوثيق · النزاع · تغيير النفس** (البقرة 282 · الأنفال 46 · الرعد 11)")
-        use_ctx = st.checkbox("أجب عن هذه الأسئلة", key="qr_uctx")
-        other = st.radio("هل القرار التزام مع طرف آخر؟", ["لا", "نعم"], horizontal=True, key="qr_other")
-        doc = st.radio("هل هو موثّق كتابةً؟", ["نعم", "لا"], horizontal=True, key="qr_doc")
-        conf = st.radio("هل بين المعنيين نزاع قائم؟", ["لا", "نعم"], horizontal=True, key="qr_conf")
-        solves = st.radio("هل القرار لمعالجة مشكلة؟", ["لا", "نعم"], horizontal=True, key="qr_solves")
-        selfc = st.radio("هل ستغيّر شيئاً في سلوكك أنت؟", ["نعم", "لا"], horizontal=True, key="qr_selfc")
-        und = st.radio("هل تفهم أساس القرار بنفسك؟ (الإسراء 36)", ["نعم", "لا"], horizontal=True, key="qr_und")
-        ahead = st.radio("هل تصوّرت نتيجته بعد سنة؟ (الحشر 18)", ["نعم", "لا"], horizontal=True, key="qr_ahead")
+        _t1, _t2, _t3 = st.tabs(["📌 الأساسيات (1–4)", "⚖️ العدل (5–7)", "🧭 السياق (8)"])
+        with _t1:
+            st.markdown("**1) التبيّن — هل المعلومة صحيحة؟**")
+            prior = st.slider("احتمالك المبدئي أنها صحيحة", 0.01, 0.99, 0.2, key="qr_prior")
+            n = int(st.number_input("عدد الأدلة المستقلة", 0, 10, 2, key="qr_n"))
+            lrs = [
+                st.select_slider(
+                    f"قوة الدليل {i + 1}", [1, 1.5, 2, 5, 10], 2, key=f"qr_l{i}",
+                    help="1 لا يفيد · 2 ضعيف · 5 قوي · 10 قوي جداً. تكرار الخبر من مصدر واحد ليس دليلاً مستقلاً.",
+                )
+                for i in range(n)
+            ]
+            st.markdown("**2) الوسع**")
+            req = st.number_input("المطلوب (مال أو ساعات)", 0.0, value=1000.0, key="qr_req")
+            cap = st.number_input("طاقتك المتاحة بالوحدة نفسها", 0.01, value=2000.0, key="qr_cap")
+            st.markdown("**3) القوام**")
+            inc = st.number_input("متوسط دخلك الشهري", 0.01, value=1500.0, key="qr_inc")
+            sp = st.number_input("إنفاقك الشهري", 0.0, value=1000.0, key="qr_sp")
+            res = st.number_input("مدخراتك", 0.0, value=3000.0, key="qr_res")
+            loss = st.number_input("أسوأ خسارة محتملة من القرار", 0.0, value=1000.0, key="qr_loss")
+            st.markdown("**4) الشورى**")
+            m = int(st.number_input("عدد المستشارين", 0, 6, 0, key="qr_m"))
+            adv = []
+            for i in range(m):
+                a = st.radio(f"رأي المستشار {i + 1}", ["موافق", "معارض"], horizontal=True, key=f"qr_a{i}")
+                ind = st.slider(f"استقلاله {i + 1}", 0.0, 1.0, 0.7, key=f"qr_i{i}")
+                adv.append((1 if a == "موافق" else -1, ind))
+        with _t2:
+            st.markdown("**5) النفع والضرر** (بنية المقارنة في البقرة 219 فقط)")
+            use_bh = st.checkbox("أدخل النفع والضرر", key="qr_ubh")
+            ben = st.number_input("النفع المتوقع", 0.0, value=0.0, key="qr_ben")
+            harm = st.number_input("الضرر المتوقع", 0.0, value=0.0, key="qr_harm")
+            st.markdown("**6) تبادل الأدوار** (النساء 135)")
+            sw = st.radio("لو كنت الطرف الآخر أتقبل الحكم نفسه؟", ["لم أحدد", "نعم", "لا", "غير متأكد"],
+                          horizontal=True, key="qr_sw")
+            st.markdown("**7) ثبات المعيار** (المطففين)")
+            use_std = st.checkbox("أدخل المعيارين", key="qr_ustd")
+            so = st.number_input("ما تطلبه لنفسك", 0.0, value=0.0, key="qr_so")
+            sg = st.number_input("ما تقدمه لغيرك", 0.0, value=0.0, key="qr_sg")
+        with _t3:
+            st.markdown("**8) التوثيق · النزاع · تغيير النفس** (البقرة 282 · الأنفال 46 · الرعد 11)")
+            use_ctx = st.checkbox("أجب عن هذه الأسئلة", key="qr_uctx")
+            other = st.radio("هل القرار التزام مع طرف آخر؟", ["لا", "نعم"], horizontal=True, key="qr_other")
+            doc = st.radio("هل هو موثّق كتابةً؟", ["نعم", "لا"], horizontal=True, key="qr_doc")
+            conf = st.radio("هل بين المعنيين نزاع قائم؟", ["لا", "نعم"], horizontal=True, key="qr_conf")
+            solves = st.radio("هل القرار لمعالجة مشكلة؟", ["لا", "نعم"], horizontal=True, key="qr_solves")
+            selfc = st.radio("هل ستغيّر شيئاً في سلوكك أنت؟", ["نعم", "لا"], horizontal=True, key="qr_selfc")
+            und = st.radio("هل تفهم أساس القرار بنفسك؟ (الإسراء 36)", ["نعم", "لا"], horizontal=True, key="qr_und")
+            ahead = st.radio("هل تصوّرت نتيجته بعد سنة؟ (الحشر 18)", ["نعم", "لا"], horizontal=True, key="qr_ahead")
         go = st.form_submit_button("احسب", use_container_width=True)
 
     if go:
