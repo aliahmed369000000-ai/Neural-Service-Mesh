@@ -8,6 +8,37 @@ import math
 
 MIN_RUNWAY = 3  # أشهر؛ حدّ أدنى مفترض قابل للتعديل
 
+# تصنيف الرسائل تحت ثلاثة عناوين لتسهيل القراءة (يعتمد على كلمات مفتاحية في نص
+# الرسالة؛ اختبار في tests/test_qarar.py يتأكد أن كل رسالة تحصل على تصنيف).
+ORDER = ("المعرفة", "القدرة", "العدل", "عام")
+_CATS = (
+    ("المعرفة", ("التبيّن", "الأدلة", "المستشار", "الشورى", "الإسراء 36", "ثقتك", "الرعد 11")),
+    ("القدرة", ("السعة", "المطلوب", "القوام", "مدخر", "خسارة", "الإنفاق", "إنفاقك", "الحشر 18", "هلاك")),
+    ("العدل", ("النفع", "الضرر", "الأدوار", "المعيار", "معيارك", "الطرف الآخر", "البقرة 282", "الأنفال 46", "الإسراء 34")),
+)
+
+
+class Msg(str):
+    """نص رسالة يحمل تصنيفه في الخاصية cat (يبقى نصاً عادياً في كل استعمال آخر)."""
+    cat = "عام"
+
+
+def _tag(text):
+    m = Msg(text)
+    for cat, keys in _CATS:
+        if any(k in text for k in keys):
+            m.cat = cat
+            break
+    return m
+
+
+def group(items):
+    """يجمع الرسائل حسب التصنيف بالترتيب: المعرفة ثم القدرة ثم العدل ثم عام."""
+    out = {c: [] for c in ORDER}
+    for it in items:
+        out[getattr(it, "cat", "عام")].append(it)
+    return {c: v for c, v in out.items() if v}
+
 def tabayyun(prior, lrs, target=0.95):
     """التبيّن: odds_post = odds_prior * prod(LR). كل LR لدليل مستقل (1 = لا يفيد)."""
     prior = min(max(prior, 1e-6), 1 - 1e-6)      # حماية من القسمة على صفر عند 0 أو 1
@@ -92,7 +123,7 @@ def decide(d):
     verdict = "قف" if stops else ("تمهّل" if waits else "الأرجح أن القرار سليم من هذه الجهات")
     if not stops and not waits:
         reasons.append("اجتاز القرار الفحوص التي أدخلتها: اعزم ونفّذ ولا تؤجّل بلا سبب (آل عمران 159: فإذا عزمت فتوكل)")
-    return verdict, reasons, stops + waits
+    return verdict, [_tag(x) for x in reasons], [_tag(x) for x in stops + waits]
 
 def what_if(d):
     """تحليل حساسية: أي تغيير واحد في معطياتك يقلب النتيجة؟"""

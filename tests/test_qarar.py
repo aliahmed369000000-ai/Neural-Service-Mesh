@@ -1,5 +1,5 @@
 """اختبارات «قرار» — منطق نقي بلا مفاتيح API ولا شبكة."""
-from core.qarar import decide, tabayyun, what_if
+from core.qarar import decide, tabayyun, what_if, group, ORDER
 
 BASE = dict(prior=0.3, lrs=[5, 5, 3], required=3000, capacity=5000,
             income_avg=1500, spend=1000, reserve=9000, worst_loss=2000, advisors=[(1, 0.8)])
@@ -61,6 +61,24 @@ def test_edge_inputs_do_not_crash():
     assert decide(dict(BASE, prior=0.01, lrs=[0, 2, 0, 5]))[0] == "تمهّل"
     assert decide(dict(BASE, capacity=0, income_avg=0, spend=0))[0] in ("قف", "تمهّل")
     what_if(dict(BASE, prior=1, lrs=[]))
+
+
+def test_every_message_gets_a_category():
+    full = dict(BASE, prior=0.05, lrs=[2], required=9000, worst_loss=20000, spend=2000,
+                advisors=[(-1, 1)], benefit=1, harm=2, swap="no", std_self=100, std_other=60,
+                confidence=0.95, other_party=True, documented=False, conflict=True,
+                solves_problem=True, self_change=False, understands=False,
+                looked_ahead=False, breaks_promise=True)
+    _, reasons, todo = decide(full)
+    for m in reasons + todo:
+        assert m.cat in ORDER[:3], m
+    assert len(group(todo)) == 3
+
+
+def test_execute_note_is_general():
+    _, reasons, _ = decide(BASE)
+    note = [r for r in reasons if "آل عمران 159" in r][0]
+    assert note.cat == "عام"
 
 
 def test_execute_note_only_when_sound():

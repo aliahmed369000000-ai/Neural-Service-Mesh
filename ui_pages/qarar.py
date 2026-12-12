@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from core.qarar import decide, what_if
+from core.qarar import decide, what_if, group
 
 _SWAP = {"نعم": "yes", "لا": "no", "غير متأكد": "unsure"}
 
@@ -128,10 +128,13 @@ def render_qarar():
         (st.error if verdict == "قف" else st.warning if verdict == "تمهّل" else st.success)(
             f"النتيجة: {verdict}"
         )
-        for r in reasons:
-            st.write("•", r)
-        for t in todo:
-            st.write("❗", t)
+        _g_r, _g_t = group(reasons), group(todo)
+        for _cat in list(dict.fromkeys(list(_g_r) + list(_g_t))):
+            st.markdown(f"**{_cat}**")
+            for r in _g_r.get(_cat, []):
+                st.write("•", r)
+            for t in _g_t.get(_cat, []):
+                st.write("❗", t)
         ww = what_if(d)
         if ww:
             st.markdown("**ما الذي يغيّر النتيجة؟**")
