@@ -45,6 +45,16 @@ def test_knowledge_and_foresight():
     assert decide(dict(BASE, understands=True, looked_ahead=True))[0].startswith("الأرجح")
 
 
+def test_promise_and_overconfidence():
+    assert decide(dict(BASE, breaks_promise=True))[0] == "تمهّل"
+    assert decide(dict(BASE, breaks_promise=False))[0].startswith("الأرجح")
+    # BASE posterior ~97%: ثقة 100% لا تتجاوز الفرق المسموح
+    assert decide(dict(BASE, confidence=1.0))[0].startswith("الأرجح")
+    weak = dict(BASE, prior=0.05, lrs=[2], confidence=0.95)
+    assert decide(weak)[0] == "تمهّل"
+    assert any("ثقتك المعلنة" in x for x in decide(weak)[2])
+
+
 def test_execute_note_only_when_sound():
     assert any("آل عمران 159" in r for r in decide(BASE)[1])
     assert not any("آل عمران 159" in r for r in decide(dict(BASE, conflict=True))[1])

@@ -21,12 +21,14 @@ _BASE_EX = {
     "qr_ustd": True, "qr_so": 60.0, "qr_sg": 60.0, "qr_uctx": True,
     "qr_other": "نعم", "qr_doc": "نعم", "qr_conf": "لا", "qr_solves": "لا",
     "qr_selfc": "نعم", "qr_und": "نعم", "qr_ahead": "نعم",
+    "qr_ucf": False, "qr_cf": 0.5, "qr_prom": "لا",
 }
 _WEAK_EX = dict(_BASE_EX, **{
     "qr_prior": 0.05, "qr_n": 2, "qr_l0": 2, "qr_l1": 1.5, "qr_req": 8000.0,
     "qr_sp": 1300.0, "qr_res": 4000.0, "qr_loss": 4000.0, "qr_a0": "معارض",
     "qr_i0": 0.9, "qr_ben": 500.0, "qr_harm": 900.0, "qr_sw": "لا", "qr_so": 100.0,
     "qr_doc": "لا", "qr_conf": "نعم", "qr_und": "لا", "qr_ahead": "لا",
+    "qr_ucf": True, "qr_cf": 0.95, "qr_prom": "نعم",
 })
 
 
@@ -39,7 +41,7 @@ def render_qarar():
     st.markdown('<div class="section-header">⚖️ قرار — أداة دعم القرار</div>', unsafe_allow_html=True)
     st.caption(
         "ترتّب قرارك من عدة جهات مستوحاة من معاني آيات (التبيّن · الوسع · القوام · الشورى · "
-        "النفع والضرر · تبادل الأدوار · ثبات المعيار · التوثيق · النزاع · تغيير النفس · العلم · النظر في الغد). هي أداة ترتيب وليست فتوى ولا تحكم "
+        "النفع والضرر · تبادل الأدوار · ثبات المعيار · التوثيق · النزاع · تغيير النفس · العلم · النظر في الغد · العهد · معايرة الثقة). هي أداة ترتيب وليست فتوى ولا تحكم "
         "على الحلال والحرام، ولا تضمن نتيجة. أرقامك لا تُحفظ على الخادم."
     )
 
@@ -63,6 +65,9 @@ def render_qarar():
                 )
                 for i in range(n)
             ]
+            use_cf = st.checkbox("أدخل ثقتك الحالية بصحة المعلومة", key="qr_ucf")
+            conf_in = st.slider("ثقتك الحالية", 0.0, 1.0, 0.5, key="qr_cf",
+                                help="تُقارَن بما تسنده أدلتك فعلاً (الإسراء 36–37 استئناساً).")
             st.markdown("**2) الوسع**")
             req = st.number_input("المطلوب (مال أو ساعات)", 0.0, value=1000.0, key="qr_req")
             cap = st.number_input("طاقتك المتاحة بالوحدة نفسها", 0.01, value=2000.0, key="qr_cap")
@@ -100,11 +105,14 @@ def render_qarar():
             selfc = st.radio("هل ستغيّر شيئاً في سلوكك أنت؟", ["نعم", "لا"], horizontal=True, key="qr_selfc")
             und = st.radio("هل تفهم أساس القرار بنفسك؟ (الإسراء 36)", ["نعم", "لا"], horizontal=True, key="qr_und")
             ahead = st.radio("هل تصوّرت نتيجته بعد سنة؟ (الحشر 18)", ["نعم", "لا"], horizontal=True, key="qr_ahead")
+            prom = st.radio("هل يخالف عهداً أو وعداً سابقاً؟ (الإسراء 34)", ["لا", "نعم"], horizontal=True, key="qr_prom")
         go = st.form_submit_button("احسب", use_container_width=True)
 
     if go:
         d = dict(prior=prior, lrs=lrs, required=req, capacity=cap, income_avg=inc,
                  spend=sp, reserve=res, worst_loss=loss, advisors=adv)
+        if use_cf:
+            d["confidence"] = conf_in
         if use_bh:
             d.update(benefit=ben, harm=harm)
         if sw != "لم أحدد":
@@ -115,7 +123,7 @@ def render_qarar():
             d.update(other_party=(other == "نعم"), documented=(doc == "نعم"),
                      conflict=(conf == "نعم"), solves_problem=(solves == "نعم"),
                      self_change=(selfc == "نعم"), understands=(und == "نعم"),
-                     looked_ahead=(ahead == "نعم"))
+                     looked_ahead=(ahead == "نعم"), breaks_promise=(prom == "نعم"))
         verdict, reasons, todo = decide(d)
         (st.error if verdict == "قف" else st.warning if verdict == "تمهّل" else st.success)(
             f"النتيجة: {verdict}"
