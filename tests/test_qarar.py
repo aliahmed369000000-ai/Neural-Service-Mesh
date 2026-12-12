@@ -55,6 +55,14 @@ def test_promise_and_overconfidence():
     assert any("ثقتك المعلنة" in x for x in decide(weak)[2])
 
 
+def test_edge_inputs_do_not_crash():
+    for prior in (0, 1):
+        assert decide(dict(BASE, prior=prior))[0] in ("قف", "تمهّل", "الأرجح أن القرار سليم من هذه الجهات")
+    assert decide(dict(BASE, prior=0.01, lrs=[0, 2, 0, 5]))[0] == "تمهّل"
+    assert decide(dict(BASE, capacity=0, income_avg=0, spend=0))[0] in ("قف", "تمهّل")
+    what_if(dict(BASE, prior=1, lrs=[]))
+
+
 def test_execute_note_only_when_sound():
     assert any("آل عمران 159" in r for r in decide(BASE)[1])
     assert not any("آل عمران 159" in r for r in decide(dict(BASE, conflict=True))[1])

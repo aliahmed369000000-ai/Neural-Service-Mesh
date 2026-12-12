@@ -10,9 +10,10 @@ MIN_RUNWAY = 3  # أشهر؛ حدّ أدنى مفترض قابل للتعديل
 
 def tabayyun(prior, lrs, target=0.95):
     """التبيّن: odds_post = odds_prior * prod(LR). كل LR لدليل مستقل (1 = لا يفيد)."""
+    prior = min(max(prior, 1e-6), 1 - 1e-6)      # حماية من القسمة على صفر عند 0 أو 1
     odds = prior / (1 - prior)
     for lr in lrs:
-        odds *= lr
+        odds *= max(lr, 1e-6)                    # قوة الدليل لا تكون صفراً
     post = odds / (1 + odds)
     return post, post >= target
 
@@ -36,8 +37,8 @@ def decide(d):
     post, ok = tabayyun(d["prior"], d["lrs"], d.get("target", 0.95))
     reasons.append(f"التبيّن: احتمال صحة المعلومة بعد الأدلة = {post:.0%} (الهدف {d.get('target',0.95):.0%})")
     if not ok:
-        need = math.log((d.get("target",0.95)/(1-d.get("target",0.95))) /
-                        (d["prior"]/(1-d["prior"])*math.prod(d["lrs"]) )) / math.log(5)
+        odds_now = max(post / (1 - post), 1e-12)
+        need = math.log((d.get("target", 0.95) / (1 - d.get("target", 0.95))) / odds_now) / math.log(5)
         waits.append(f"الأدلة غير كافية؛ تقريباً {max(1, math.ceil(need))} دليل قوي مستقل إضافي (LR≈5)")
     r = wus(d["required"], d["capacity"])
     reasons.append(f"السعة: المطلوب/الطاقة = {r:.2f}")
