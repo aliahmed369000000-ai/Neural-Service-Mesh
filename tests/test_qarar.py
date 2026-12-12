@@ -81,6 +81,14 @@ def test_execute_note_is_general():
     assert note.cat == "عام"
 
 
+def test_negative_runway_wording():
+    _, reasons, _ = decide(dict(BASE, worst_loss=20000))
+    txt = " ".join(reasons)
+    assert "تتجاوز مدخراتك" in txt and "-" not in txt.split("تتجاوز مدخراتك")[1].split("شهراً")[0]
+    _, ok_reasons, _ = decide(BASE)
+    assert any("يبقى مدخر يكفي" in r for r in ok_reasons)
+
+
 def test_execute_note_only_when_sound():
     assert any("آل عمران 159" in r for r in decide(BASE)[1])
     assert not any("آل عمران 159" in r for r in decide(dict(BASE, conflict=True))[1])

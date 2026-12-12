@@ -76,7 +76,10 @@ def decide(d):
     if r > 1: waits.append("المطلوب فوق طاقتك؛ قلّله أو أجّله أو اطلب عوناً")
     sr, runway, safe = qawam(d["income_avg"], d["spend"], d["reserve"], d["worst_loss"])
     reasons.append(f"القوام: الإنفاق = {sr:.0%} من متوسط الدخل")
-    reasons.append(f"بعد أسوأ خسارة يبقى مدخر يكفي {runway:.1f} شهراً")
+    if runway >= 0:
+        reasons.append(f"بعد أسوأ خسارة يبقى مدخر يكفي {runway:.1f} شهراً")
+    else:
+        reasons.append(f"أسوأ خسارة تتجاوز مدخراتك بما يعادل {-runway:.1f} شهراً من إنفاقك")
     if runway < 0: stops.append("أسوأ سيناريو يتجاوز مدخراتك: خطر هلاك؛ لا تقدم")
     elif not safe: waits.append("بعد أسوأ خسارة يبقى أقل من 3 أشهر؛ قلّل الحجم")
     if sr > 1: waits.append("إنفاقك فوق متوسط دخلك")
