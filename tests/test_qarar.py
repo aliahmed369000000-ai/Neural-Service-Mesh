@@ -31,6 +31,19 @@ def test_new_checks():
     assert decide(dict(BASE, benefit=2, harm=1, swap="yes", std_self=60, std_other=60))[0].startswith("الأرجح")
 
 
+def test_context_checks():
+    assert decide(dict(BASE, other_party=True, documented=False))[0] == "تمهّل"
+    assert decide(dict(BASE, other_party=True, documented=True))[0].startswith("الأرجح")
+    assert decide(dict(BASE, conflict=True))[0] == "تمهّل"
+    assert decide(dict(BASE, solves_problem=True, self_change=False))[0] == "تمهّل"
+    assert decide(dict(BASE, solves_problem=True, self_change=True))[0].startswith("الأرجح")
+
+
+def test_execute_note_only_when_sound():
+    assert any("آل عمران 159" in r for r in decide(BASE)[1])
+    assert not any("آل عمران 159" in r for r in decide(dict(BASE, conflict=True))[1])
+
+
 def test_what_if_returns_list():
     assert isinstance(what_if(dict(BASE, required=9000)), list)
 

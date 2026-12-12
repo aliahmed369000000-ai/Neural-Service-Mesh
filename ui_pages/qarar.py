@@ -16,8 +16,8 @@ _SWAP = {"نعم": "yes", "لا": "no", "غير متأكد": "unsure"}
 def render_qarar():
     st.markdown('<div class="section-header">⚖️ قرار — أداة دعم القرار</div>', unsafe_allow_html=True)
     st.caption(
-        "ترتّب قرارك من سبع جهات مستوحاة من معاني آيات (التبيّن · الوسع · القوام · الشورى · "
-        "النفع والضرر · تبادل الأدوار · ثبات المعيار). هي أداة ترتيب وليست فتوى ولا تحكم "
+        "ترتّب قرارك من عدة جهات مستوحاة من معاني آيات (التبيّن · الوسع · القوام · الشورى · "
+        "النفع والضرر · تبادل الأدوار · ثبات المعيار · التوثيق · النزاع · تغيير النفس). هي أداة ترتيب وليست فتوى ولا تحكم "
         "على الحلال والحرام، ولا تضمن نتيجة. أرقامك لا تُحفظ على الخادم."
     )
 
@@ -58,6 +58,13 @@ def render_qarar():
         use_std = st.checkbox("أدخل المعيارين", key="qr_ustd")
         so = st.number_input("ما تطلبه لنفسك", 0.0, value=0.0, key="qr_so")
         sg = st.number_input("ما تقدمه لغيرك", 0.0, value=0.0, key="qr_sg")
+        st.markdown("**8) التوثيق · النزاع · تغيير النفس** (البقرة 282 · الأنفال 46 · الرعد 11)")
+        use_ctx = st.checkbox("أجب عن هذه الأسئلة", key="qr_uctx")
+        other = st.radio("هل القرار التزام مع طرف آخر؟", ["لا", "نعم"], horizontal=True, key="qr_other")
+        doc = st.radio("هل هو موثّق كتابةً؟", ["نعم", "لا"], horizontal=True, key="qr_doc")
+        conf = st.radio("هل بين المعنيين نزاع قائم؟", ["لا", "نعم"], horizontal=True, key="qr_conf")
+        solves = st.radio("هل القرار لمعالجة مشكلة؟", ["لا", "نعم"], horizontal=True, key="qr_solves")
+        selfc = st.radio("هل ستغيّر شيئاً في سلوكك أنت؟", ["نعم", "لا"], horizontal=True, key="qr_selfc")
         go = st.form_submit_button("احسب", use_container_width=True)
 
     if go:
@@ -69,6 +76,10 @@ def render_qarar():
             d["swap"] = _SWAP[sw]
         if use_std:
             d.update(std_self=so, std_other=sg)
+        if use_ctx:
+            d.update(other_party=(other == "نعم"), documented=(doc == "نعم"),
+                     conflict=(conf == "نعم"), solves_problem=(solves == "نعم"),
+                     self_change=(selfc == "نعم"))
         verdict, reasons, todo = decide(d)
         (st.error if verdict == "قف" else st.warning if verdict == "تمهّل" else st.success)(
             f"النتيجة: {verdict}"
