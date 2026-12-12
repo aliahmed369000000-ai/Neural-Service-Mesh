@@ -12,6 +12,28 @@ from core.qarar import decide, what_if
 
 _SWAP = {"نعم": "yes", "لا": "no", "غير متأكد": "unsure"}
 
+# أمثلة جاهزة تملأ النموذج (للتعرّف على الأداة فقط، أرقام وهمية)
+_BASE_EX = {
+    "qr_prior": 0.3, "qr_n": 3, "qr_l0": 5, "qr_l1": 5, "qr_l2": 3,
+    "qr_req": 3000.0, "qr_cap": 5000.0, "qr_inc": 1500.0, "qr_sp": 1000.0,
+    "qr_res": 9000.0, "qr_loss": 2000.0, "qr_m": 1, "qr_a0": "موافق", "qr_i0": 0.8,
+    "qr_ubh": True, "qr_ben": 900.0, "qr_harm": 300.0, "qr_sw": "نعم",
+    "qr_ustd": True, "qr_so": 60.0, "qr_sg": 60.0, "qr_uctx": True,
+    "qr_other": "نعم", "qr_doc": "نعم", "qr_conf": "لا", "qr_solves": "لا",
+    "qr_selfc": "نعم", "qr_und": "نعم", "qr_ahead": "نعم",
+}
+_WEAK_EX = dict(_BASE_EX, **{
+    "qr_prior": 0.05, "qr_n": 2, "qr_l0": 2, "qr_l1": 1.5, "qr_req": 8000.0,
+    "qr_sp": 1300.0, "qr_res": 4000.0, "qr_loss": 4000.0, "qr_a0": "معارض",
+    "qr_i0": 0.9, "qr_ben": 500.0, "qr_harm": 900.0, "qr_sw": "لا", "qr_so": 100.0,
+    "qr_doc": "لا", "qr_conf": "نعم", "qr_und": "لا", "qr_ahead": "لا",
+})
+
+
+def _load_example(values):
+    for k, v in values.items():
+        st.session_state[k] = v
+
 
 def render_qarar():
     st.markdown('<div class="section-header">⚖️ قرار — أداة دعم القرار</div>', unsafe_allow_html=True)
@@ -20,6 +42,13 @@ def render_qarar():
         "النفع والضرر · تبادل الأدوار · ثبات المعيار · التوثيق · النزاع · تغيير النفس · العلم · النظر في الغد). هي أداة ترتيب وليست فتوى ولا تحكم "
         "على الحلال والحرام، ولا تضمن نتيجة. أرقامك لا تُحفظ على الخادم."
     )
+
+    _c1, _c2 = st.columns(2)
+    _c1.button("🧪 مثال: قرار متماسك", key="qr_ex_ok", use_container_width=True,
+               on_click=_load_example, args=(_BASE_EX,))
+    _c2.button("🧪 مثال: قرار ضعيف", key="qr_ex_weak", use_container_width=True,
+               on_click=_load_example, args=(_WEAK_EX,))
+    st.caption("الأمثلة تملأ النموذج بأرقام وهمية لتفهم الأداة، ثم اضغط «احسب».")
 
     with st.form("qarar_form"):
         _t1, _t2, _t3 = st.tabs(["📌 الأساسيات (1–4)", "⚖️ العدل (5–7)", "🧭 السياق (8)"])

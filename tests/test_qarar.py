@@ -58,7 +58,7 @@ def test_page_renders_and_computes():
     from streamlit.testing.v1 import AppTest
     at = AppTest.from_function(_page).run(timeout=30)
     assert not at.exception
-    at.button[0].click().run(timeout=30)
+    at.button[-1].click().run(timeout=30)
     assert not at.exception
     assert any("النتيجة" in w.value for w in list(at.warning) + list(at.success) + list(at.error))
 
@@ -66,3 +66,22 @@ def test_page_renders_and_computes():
 def _page():
     from ui_pages.qarar import render_qarar
     render_qarar()
+
+
+def _example_page():
+    from ui_pages.qarar import render_qarar
+    render_qarar()
+
+
+def _run_example(key):
+    from streamlit.testing.v1 import AppTest
+    at = AppTest.from_function(_example_page).run(timeout=30)
+    at.button(key=key).click().run(timeout=30)
+    at.button[-1].click().run(timeout=30)
+    assert not at.exception
+    return [w.value for w in list(at.warning) + list(at.success) + list(at.error)]
+
+
+def test_example_buttons_give_expected_verdicts():
+    assert _run_example("qr_ex_ok") == ["النتيجة: الأرجح أن القرار سليم من هذه الجهات"]
+    assert _run_example("qr_ex_weak") == ["النتيجة: تمهّل"]
