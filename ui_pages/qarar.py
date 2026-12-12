@@ -17,7 +17,7 @@ def render_qarar():
     st.markdown('<div class="section-header">⚖️ قرار — أداة دعم القرار</div>', unsafe_allow_html=True)
     st.caption(
         "ترتّب قرارك من عدة جهات مستوحاة من معاني آيات (التبيّن · الوسع · القوام · الشورى · "
-        "النفع والضرر · تبادل الأدوار · ثبات المعيار · التوثيق · النزاع · تغيير النفس). هي أداة ترتيب وليست فتوى ولا تحكم "
+        "النفع والضرر · تبادل الأدوار · ثبات المعيار · التوثيق · النزاع · تغيير النفس · العلم · النظر في الغد). هي أداة ترتيب وليست فتوى ولا تحكم "
         "على الحلال والحرام، ولا تضمن نتيجة. أرقامك لا تُحفظ على الخادم."
     )
 
@@ -65,6 +65,8 @@ def render_qarar():
         conf = st.radio("هل بين المعنيين نزاع قائم؟", ["لا", "نعم"], horizontal=True, key="qr_conf")
         solves = st.radio("هل القرار لمعالجة مشكلة؟", ["لا", "نعم"], horizontal=True, key="qr_solves")
         selfc = st.radio("هل ستغيّر شيئاً في سلوكك أنت؟", ["نعم", "لا"], horizontal=True, key="qr_selfc")
+        und = st.radio("هل تفهم أساس القرار بنفسك؟ (الإسراء 36)", ["نعم", "لا"], horizontal=True, key="qr_und")
+        ahead = st.radio("هل تصوّرت نتيجته بعد سنة؟ (الحشر 18)", ["نعم", "لا"], horizontal=True, key="qr_ahead")
         go = st.form_submit_button("احسب", use_container_width=True)
 
     if go:
@@ -79,7 +81,8 @@ def render_qarar():
         if use_ctx:
             d.update(other_party=(other == "نعم"), documented=(doc == "نعم"),
                      conflict=(conf == "نعم"), solves_problem=(solves == "نعم"),
-                     self_change=(selfc == "نعم"))
+                     self_change=(selfc == "نعم"), understands=(und == "نعم"),
+                     looked_ahead=(ahead == "نعم"))
         verdict, reasons, todo = decide(d)
         (st.error if verdict == "قف" else st.warning if verdict == "تمهّل" else st.success)(
             f"النتيجة: {verdict}"

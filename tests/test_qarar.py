@@ -39,6 +39,12 @@ def test_context_checks():
     assert decide(dict(BASE, solves_problem=True, self_change=True))[0].startswith("الأرجح")
 
 
+def test_knowledge_and_foresight():
+    assert decide(dict(BASE, understands=False))[0] == "تمهّل"
+    assert decide(dict(BASE, looked_ahead=False))[0] == "تمهّل"
+    assert decide(dict(BASE, understands=True, looked_ahead=True))[0].startswith("الأرجح")
+
+
 def test_execute_note_only_when_sound():
     assert any("آل عمران 159" in r for r in decide(BASE)[1])
     assert not any("آل عمران 159" in r for r in decide(dict(BASE, conflict=True))[1])
