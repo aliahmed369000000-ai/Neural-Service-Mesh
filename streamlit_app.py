@@ -40,6 +40,7 @@ def _lazy_page(module_path: str, func_name: str):
 render_search = _lazy_page("ui_pages.search", "render_search")
 render_quran = _lazy_page("ui_pages.quran", "render_quran")
 render_qa = _lazy_page("ui_pages.qa", "render_qa")
+render_qarar = _lazy_page("ui_pages.qarar", "render_qarar")
 render_higgsfield = _lazy_page("ui_pages.higgsfield", "render_higgsfield")
 _training_mod = None  # import كامل عند أول طلب (الوحدة فيها دالتان render)
 def render_training(*a, **kw):
@@ -591,6 +592,7 @@ def main():
         ("🤖 الوكلاء", render_agents_group),
         ("🎨 المحتوى الإبداعي", render_creative_hub),
         ("🎓 التدريب والعمليات", render_training_ops_hub),
+        ("⚖️ قرار", render_qarar),
     ]
     if st.session_state.get("_dev_console_unlocked", False):
         _tab_defs.append(("⚙️ النظام", render_system_group))

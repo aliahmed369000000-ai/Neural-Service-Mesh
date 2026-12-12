@@ -1,0 +1,92 @@
+"""
+ui_pages/qarar.py
+تبويب «⚖️ قرار» — أداة دعم قرار مبنية على نماذج رياضية مستوحاة من بنى في آيات.
+ليست فتوى ولا تضمن نتيجة. لا تُحفظ أي معطيات على الخادم: سجل القرارات في
+st.session_state لجلسة الزائر فقط (التطبيق عام ومشترك بين الزوار).
+"""
+from __future__ import annotations
+
+import streamlit as st
+
+from core.qarar import decide, what_if
+
+_SWAP = {"نعم": "yes", "لا": "no", "غير متأكد": "unsure"}
+
+
+def render_qarar():
+    st.markdown('<div class="section-header">⚖️ قرار — أداة دعم القرار</div>', unsafe_allow_html=True)
+    st.caption(
+        "ترتّب قرارك من سبع جهات مستوحاة من معاني آيات (التبيّن · الوسع · القوام · الشورى · "
+        "النفع والضرر · تبادل الأدوار · ثبات المعيار). هي أداة ترتيب وليست فتوى ولا تحكم "
+        "على الحلال والحرام، ولا تضمن نتيجة. أرقامك لا تُحفظ على الخادم."
+    )
+
+    with st.form("qarar_form"):
+        st.markdown("**1) التبيّن — هل المعلومة صحيحة؟**")
+        prior = st.slider("احتمالك المبدئي أنها صحيحة", 0.01, 0.99, 0.2, key="qr_prior")
+        n = int(st.number_input("عدد الأدلة المستقلة", 0, 10, 2, key="qr_n"))
+        lrs = [
+            st.select_slider(
+                f"قوة الدليل {i + 1}", [1, 1.5, 2, 5, 10], 2, key=f"qr_l{i}",
+                help="1 لا يفيد · 2 ضعيف · 5 قوي · 10 قوي جداً. تكرار الخبر من مصدر واحد ليس دليلاً مستقلاً.",
+            )
+            for i in range(n)
+        ]
+        st.markdown("**2) الوسع**")
+        req = st.number_input("المطلوب (مال أو ساعات)", 0.0, value=1000.0, key="qr_req")
+        cap = st.number_input("طاقتك المتاحة بالوحدة نفسها", 0.01, value=2000.0, key="qr_cap")
+        st.markdown("**3) القوام**")
+        inc = st.number_input("متوسط دخلك الشهري", 0.01, value=1500.0, key="qr_inc")
+        sp = st.number_input("إنفاقك الشهري", 0.0, value=1000.0, key="qr_sp")
+        res = st.number_input("مدخراتك", 0.0, value=3000.0, key="qr_res")
+        loss = st.number_input("أسوأ خسارة محتملة من القرار", 0.0, value=1000.0, key="qr_loss")
+        st.markdown("**4) الشورى**")
+        m = int(st.number_input("عدد المستشارين", 0, 6, 0, key="qr_m"))
+        adv = []
+        for i in range(m):
+            a = st.radio(f"رأي المستشار {i + 1}", ["موافق", "معارض"], horizontal=True, key=f"qr_a{i}")
+            ind = st.slider(f"استقلاله {i + 1}", 0.0, 1.0, 0.7, key=f"qr_i{i}")
+            adv.append((1 if a == "موافق" else -1, ind))
+        st.markdown("**5) النفع والضرر** (بنية المقارنة في البقرة 219 فقط)")
+        use_bh = st.checkbox("أدخل النفع والضرر", key="qr_ubh")
+        ben = st.number_input("النفع المتوقع", 0.0, value=0.0, key="qr_ben")
+        harm = st.number_input("الضرر المتوقع", 0.0, value=0.0, key="qr_harm")
+        st.markdown("**6) تبادل الأدوار** (النساء 135)")
+        sw = st.radio("لو كنت الطرف الآخر أتقبل الحكم نفسه؟", ["لم أحدد", "نعم", "لا", "غير متأكد"],
+                      horizontal=True, key="qr_sw")
+        st.markdown("**7) ثبات المعيار** (المطففين)")
+        use_std = st.checkbox("أدخل المعيارين", key="qr_ustd")
+        so = st.number_input("ما تطلبه لنفسك", 0.0, value=0.0, key="qr_so")
+        sg = st.number_input("ما تقدمه لغيرك", 0.0, value=0.0, key="qr_sg")
+        go = st.form_submit_button("احسب", use_container_width=True)
+
+    if go:
+        d = dict(prior=prior, lrs=lrs, required=req, capacity=cap, income_avg=inc,
+                 spend=sp, reserve=res, worst_loss=loss, advisors=adv)
+        if use_bh:
+            d.update(benefit=ben, harm=harm)
+        if sw != "لم أحدد":
+            d["swap"] = _SWAP[sw]
+        if use_std:
+            d.update(std_self=so, std_other=sg)
+        verdict, reasons, todo = decide(d)
+        (st.error if verdict == "قف" else st.warning if verdict == "تمهّل" else st.success)(
+            f"النتيجة: {verdict}"
+        )
+        for r in reasons:
+            st.write("•", r)
+        for t in todo:
+            st.write("❗", t)
+        ww = what_if(d)
+        if ww:
+            st.markdown("**ما الذي يغيّر النتيجة؟**")
+            for w in ww:
+                st.write("؟", w)
+        hist = st.session_state.setdefault("_qarar_history", [])
+        hist.append(verdict)
+        del hist[:-10]
+
+    hist = st.session_state.get("_qarar_history")
+    if hist:
+        with st.expander("نتائج هذه الجلسة"):
+            st.write(" ← ".join(reversed(hist)))
