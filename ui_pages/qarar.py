@@ -21,14 +21,14 @@ _BASE_EX = {
     "qr_ustd": True, "qr_so": 60.0, "qr_sg": 60.0, "qr_uctx": True,
     "qr_other": "نعم", "qr_doc": "نعم", "qr_conf": "لا", "qr_solves": "لا",
     "qr_selfc": "نعم", "qr_und": "نعم", "qr_ahead": "نعم",
-    "qr_ucf": False, "qr_cf": 0.5, "qr_prom": "لا",
+    "qr_ucf": False, "qr_cf": 0.5, "qr_prom": "لا", "qr_cons": "نعم", "qr_bk": "نعم",
 }
 _WEAK_EX = dict(_BASE_EX, **{
     "qr_prior": 0.05, "qr_n": 2, "qr_l0": 2, "qr_l1": 1.5, "qr_req": 8000.0,
     "qr_sp": 1300.0, "qr_res": 4000.0, "qr_loss": 4000.0, "qr_a0": "معارض",
     "qr_i0": 0.9, "qr_ben": 500.0, "qr_harm": 900.0, "qr_sw": "لا", "qr_so": 100.0,
     "qr_doc": "لا", "qr_conf": "نعم", "qr_und": "لا", "qr_ahead": "لا",
-    "qr_ucf": True, "qr_cf": 0.95, "qr_prom": "نعم",
+    "qr_ucf": True, "qr_cf": 0.95, "qr_prom": "نعم", "qr_cons": "لا", "qr_bk": "لا",
 })
 
 
@@ -106,6 +106,8 @@ def render_qarar():
             und = st.radio("هل تفهم أساس القرار بنفسك؟ (الإسراء 36)", ["نعم", "لا"], horizontal=True, key="qr_und")
             ahead = st.radio("هل تصوّرت نتيجته بعد سنة؟ (الحشر 18)", ["نعم", "لا"], horizontal=True, key="qr_ahead")
             prom = st.radio("هل يخالف عهداً أو وعداً سابقاً؟ (الإسراء 34)", ["لا", "نعم"], horizontal=True, key="qr_prom")
+            cons = st.radio("هل الطرف الآخر يعلم ما تعلمه ويقبل بحرية؟ (النساء 29)", ["نعم", "لا"], horizontal=True, key="qr_cons")
+            bk = st.radio("هل لديك خطة بديلة إن فشل القرار؟ (الأنفال 60)", ["نعم", "لا"], horizontal=True, key="qr_bk")
         go = st.form_submit_button("احسب", use_container_width=True)
 
     if go:
@@ -123,7 +125,8 @@ def render_qarar():
             d.update(other_party=(other == "نعم"), documented=(doc == "نعم"),
                      conflict=(conf == "نعم"), solves_problem=(solves == "نعم"),
                      self_change=(selfc == "نعم"), understands=(und == "نعم"),
-                     looked_ahead=(ahead == "نعم"), breaks_promise=(prom == "نعم"))
+                     looked_ahead=(ahead == "نعم"), breaks_promise=(prom == "نعم"),
+                     mutual_consent=(cons == "نعم"), has_backup=(bk == "نعم"))
         verdict, reasons, todo = decide(d)
         (st.error if verdict == "قف" else st.warning if verdict == "تمهّل" else st.success)(
             f"النتيجة: {verdict}"

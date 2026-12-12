@@ -68,7 +68,7 @@ def test_every_message_gets_a_category():
                 advisors=[(-1, 1)], benefit=1, harm=2, swap="no", std_self=100, std_other=60,
                 confidence=0.95, other_party=True, documented=False, conflict=True,
                 solves_problem=True, self_change=False, understands=False,
-                looked_ahead=False, breaks_promise=True)
+                looked_ahead=False, breaks_promise=True, mutual_consent=False, has_backup=False)
     _, reasons, todo = decide(full)
     for m in reasons + todo:
         assert m.cat in ORDER[:3], m
@@ -87,6 +87,12 @@ def test_negative_runway_wording():
     assert "تتجاوز مدخراتك" in txt and "-" not in txt.split("تتجاوز مدخراتك")[1].split("شهراً")[0]
     _, ok_reasons, _ = decide(BASE)
     assert any("يبقى مدخر يكفي" in r for r in ok_reasons)
+
+
+def test_consent_and_backup():
+    assert decide(dict(BASE, mutual_consent=False))[0] == "تمهّل"
+    assert decide(dict(BASE, has_backup=False))[0] == "تمهّل"
+    assert decide(dict(BASE, mutual_consent=True, has_backup=True))[0].startswith("الأرجح")
 
 
 def test_execute_note_only_when_sound():
